@@ -23,6 +23,12 @@ interface PiRpcClientOptions {
   /** Existing transcript to continue (`--session <path>`); set only when resuming a stopped worker. */
   resumeSession?: string;
   extensionPath?: string;
+  /**
+   * Skill directory loaded with `--skill` (the bundled Superpowers set).
+   * `--no-skills` still disables discovery, so only this directory's skills load:
+   * workers get the orchestration/method skills without the user's global ones.
+   */
+  skillDir?: string;
   extraArgs?: string[];
   env?: Record<string, string>;
   /** Optional wrapper (for example `docker run ... image pi`) prepended to the pi argv. */
@@ -125,9 +131,12 @@ export class PiRpcClient extends EventEmitter {
     if (this.opts.thinking) args.push("--thinking", this.opts.thinking);
     if (this.opts.sessionDir) args.push("--session-dir", this.opts.sessionDir);
     if (this.opts.extensionPath) args.push("--extension", this.opts.extensionPath);
-    // Workers get their contract from the spec and the copied AGENTS.md. Skill
-    // discovery stays off so globally installed skills (for example the
-    // orchestrator policy) cannot steer a worker session.
+    // The bundled skills are passed explicitly; discovery stays off so globally
+    // installed skills (for example the orchestrator policy, or the user's own
+    // ~/.agents/skills) cannot steer a worker session. pi loads --skill paths even
+    // with --no-skills, so this is exactly "our six skills, nothing else".
+    if (this.opts.skillDir) args.push("--skill", this.opts.skillDir);
+    // Workers get their contract from the spec and the copied AGENTS.md.
     args.push("--no-skills");
     if (this.opts.extraArgs) args.push(...this.opts.extraArgs);
 

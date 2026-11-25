@@ -328,6 +328,7 @@ test('worker startup passes isolation flags to the pi child', {timeout: 8000}, a
     piBin: bin,
     env: {PI_ARGV_FILE: argvFile},
     extensionPath: '/tmp/coordinator.ts',
+    skillDir: '/tmp/bundled-skills',
   });
   try {
     await c.start(5000);
@@ -335,6 +336,10 @@ test('worker startup passes isolation flags to the pi child', {timeout: 8000}, a
     const argv = JSON.parse(await readFile(argvFile, 'utf8'));
     assert.ok(argv.includes('--no-skills'), `expected --no-skills in ${JSON.stringify(argv)}`);
     assert.deepEqual(argv.slice(argv.indexOf('--extension'), argv.indexOf('--extension') + 2), ['--extension', '/tmp/coordinator.ts']);
+    // Bundled skills go in through --skill; --no-skills keeps global discovery off,
+    // so a worker loads exactly this directory and nothing the user installed.
+    assert.deepEqual(argv.slice(argv.indexOf('--skill'), argv.indexOf('--skill') + 2), ['--skill', '/tmp/bundled-skills']);
+    assert.ok(argv.indexOf('--skill') < argv.indexOf('--no-skills'), 'skill path must be passed before the isolation flag');
   } finally {
     await c.stop().catch(() => {});
     await rm(dir, {recursive: true, force: true});

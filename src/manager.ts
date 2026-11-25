@@ -1583,6 +1583,8 @@ export class Coordinator {
           name,
           sessionDir: this.sandbox ? WORKER_SESSION_DIR : sessionDirHost,
           extensionPath: this.sandbox ? WORKER_EXTENSION : this.config.extensionPath,
+          // Inside a sandbox the host skills dir is not mounted, so skip it there.
+          skillDir: this.sandbox ? undefined : this.config.skillsDir || undefined,
           ...(sandboxPrefix ? { spawnPrefix: sandboxPrefix } : {}),
           env: {
             PI_CODING_AGENT_DIR: this.sandbox ? "/session/agent" : workerAgentDir,
@@ -1851,6 +1853,7 @@ export class Coordinator {
       sessionDir: this.sandbox ? WORKER_SESSION_DIR : sessionDir,
       resumeSession: this.sandbox ? `${WORKER_SESSION_DIR}/${transcript.split("/").pop()}` : transcript,
       extensionPath: this.sandbox ? WORKER_EXTENSION : this.config.extensionPath,
+      skillDir: this.sandbox ? undefined : this.config.skillsDir || undefined,
       ...(resumeSandboxPrefix ? { spawnPrefix: resumeSandboxPrefix } : {}),
       env: {
         PI_CODING_AGENT_DIR: this.sandbox ? "/session/agent" : join(sessionDir, "agent"),

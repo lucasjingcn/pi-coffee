@@ -27,6 +27,11 @@ export interface Config {
   parallelWarnThreshold: number;
   /** Path to the worker-side pi extension. */
   extensionPath: string;
+  /**
+   * Bundled skill directory handed to workers with `--skill` (Superpowers).
+   * Empty disables it; `--no-skills` still blocks discovery of global skills.
+   */
+  skillsDir: string;
   /** Optional shared secret checked on the internal API and /mcp. */
   token: string;
   /** Directory for daemon state (locks, mailbox, board, session metadata). */
@@ -417,6 +422,8 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     ),
     extensionPath:
       env("PI_COFFEE_EXTENSION") ?? resolve(here, "..", "extensions", "pi-coordinator.ts"),
+    skillsDir:
+      env("PI_COFFEE_SKILLS_DIR") ?? resolve(here, "..", "assets", "superpowers", "skills"),
     token: env("PI_COFFEE_TOKEN") ?? "",
     dataDir,
     defaultBaseRef: env("PI_COFFEE_BASE_REF") ?? "HEAD",

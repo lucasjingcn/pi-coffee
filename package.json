@@ -53,6 +53,7 @@
   },
   "files": [
     "dist/",
+    "assets/",
     "scripts/",
     "codex/",
     "deploy/",

@@ -41,6 +41,7 @@ checks persisted credentials before startup is installed.
 | `PI_COFFEE_PI_BIN` | pinned local pi CLI with `npm run start` | Explicit pi CLI override. |
 | `PI_COFFEE_BASH_BIN` | detected Bash | Bash executable for acceptance commands; on Windows, Git for Windows supplies it. |
 | `PI_COFFEE_EXTENSION` | bundled `extensions/pi-coordinator.ts` | Coordinator extension loaded into every worker. |
+| `PI_COFFEE_SKILLS_DIR` | bundled `assets/superpowers/skills` | Bundled skills handed to each worker with `--skill`. `--no-skills` stays on, so workers load exactly this directory and none of the user's global skills; set it empty to give workers no skills at all. Not passed to docker-sandboxed workers (the host path is not mounted). |
 | `PI_COFFEE_WORKER_PLUGINS` | *(empty)* | Comma-separated glob allowlist of global plugins a worker may inherit: npm/git package sources, external extension entries and MCP server names. Empty means none; `*` restores full inheritance. Core `builtin:` extensions always survive. |
 | `PI_COFFEE_WORKER_WARN_MS` / `PI_COFFEE_WORKER_STALL_MS` / `PI_COFFEE_WORKER_IDLE_MS` | `60000` / `600000` / `1800000` | Watchdog thresholds: no-activity warning, stalled worker, idle worker. The stall deadline must exceed the warning deadline. |
 
