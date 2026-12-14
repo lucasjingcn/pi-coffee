@@ -4,7 +4,7 @@ All notable changes to pi-coffee are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-14
 
 ### Added
 
@@ -38,6 +38,14 @@ All notable changes to pi-coffee are recorded here. The format follows
 - Both READMEs now open with the one-line installer, the scripted-install flags, the credential-free
   `npm run demo` check, a copy-paste first-worker prompt and a read-only console screenshot
   (`docs/images/dashboard.png`).
+- `PI_COFFEE_HISTORY_SLIM_DAYS` (default `30`): the reclaim sweep now slims a dead
+  session's history entry once it is older than the window — transcript text,
+  acceptance files, verification/review/integration payloads and process ownership
+  are dropped, while identity, cost, tokens, outcome, counters and branch metadata
+  (everything the scoreboard, cost evidence and session list read) stay. `pi_gc`
+  reports the new `history_slimmed` count; `0` disables the pass. A long-running
+  daemon's `state.json` had grown to 4 MB with 3.9 MB of history; the sweep now
+  keeps it bounded instead of only trimming it.
 
 ### Fixed (read-only audit of the install/CLI commits)
 
@@ -384,6 +392,22 @@ Operations:
 - `tests/startup-audit.test.mjs` fails when `Dockerfile`'s `PI_VERSION` and that
   devDependency disagree, so a dependency bump can no longer leave the image on a
   pi version CI never type-checked.
+- The worker runtime pin moves to `@earendil-works/pi-coding-agent` **1.10.0**
+  (from 1.5.0), so spawned workers run the same pi generation as the interactive
+  CLI; `Dockerfile`'s `PI_VERSION` moves with it. Verified on this host: explicit
+  `--provider/--model/--thinking` still resolve for workers, and none of the
+  1.7→1.10 breaking changes (telemetry removal, `openrouter-images` rename,
+  `SessionManager.open`, `getShellConfig`, codemode `reachesTools`/`inlineBudget`)
+  touch pi-coffee's surfaces.
+- The worker agent-dir snapshot no longer copies `*.bak-*`/`*.before-*` backup
+  files: the worker only loads the live file, and the ~25 backups per session
+  directory were dead weight.
+- The `pi` launcher no longer injects `PI_COFFEE_PROVIDER/MODEL/THINKING` as
+  interactive defaults. pi 1.10 ignores `--provider/--model` placed ahead of
+  `-p/--mode`, so the injected flags were inert for typical invocations;
+  `settings.json` (`defaultProvider`/`defaultModel`/`defaultThinkingLevel`) is
+  now the single source of truth for interactive defaults, and `PI_COFFEE_*`
+  configures workers only.
 
 ## [0.3.1] - 2026-11-01
 
