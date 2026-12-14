@@ -194,8 +194,14 @@ export async function prepareWorkerAgentDir(
             await copyFile(from, to);
           } catch { throw new Error("cannot snapshot pi credentials after bounded lock retries"); }
           finally { await release?.(); }
-        } else await copyFile(from, to);
-        await chmod(to, 0o600);
+        } else {
+          // Backup snapshots (*.bak-*, *.before-*) are process history, not configuration:
+          // the worker only ever loads the live file, so copying them just clutters
+          // every session directory.
+          if (/\.(bak|before)(-.*)?$/.test(entry.name)) continue;
+          await copyFile(from, to);
+          await chmod(to, 0o600);
+        }
       }
     }
   }
