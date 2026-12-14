@@ -45,7 +45,7 @@ async function makeRepo(root) {
 /** A history entry holding every bulk field reclamation is allowed to trim. */
 function bulkEntry(id, repo, worktree) {
   return {
-    id, name: `${id}-fixture`, status: "stopped", createdAt: 1, lastActivity: 1,
+    id, name: `${id}-fixture`, status: "stopped", createdAt: 1, lastActivity: Date.now(),
     repo, worktree, branch: `pi/${id}`, cwd: repo, baseRef: sha("e"), pendingQuestions: [],
     outcome: "success_first", outcomeNote: "completed and integrated",
     lastText: "final report line ".repeat(1_500),

@@ -752,7 +752,7 @@ export class Coordinator {
    * sweeper under the same autoClean lifecycle as worktree cleanup, and on demand from
    * pi_gc (which reports the counts).
    */
-  private async reclaimStale(selected?: Set<string>): Promise<{ credentials: number; compacted: number; transcripts: number }> {
+  private async reclaimStale(selected?: Set<string>): Promise<{ credentials: number; compacted: number; transcripts: number; slimmed: number }> {
     // One bucket per session: the archived history copy and, when it still exists, the
     // runtime meta. The runtime wins in persisted state and the copy takes over once
     // the sweeper evicts it, so both are compacted and neither can resurrect the bulk.
@@ -770,6 +770,7 @@ export class Coordinator {
     let credentials = 0;
     let compacted = 0;
     let transcripts = 0;
+    let slimmed = 0;
     for (const [id, metas] of byId) {
       const stale: SessionMeta[] = [];
       for (const meta of metas) if (await this.dead(meta)) stale.push(meta);
@@ -804,20 +805,57 @@ export class Coordinator {
       for (const [meta, fields] of trimmed) meta.reclaimed = this.reclaimedMarker(meta, true, [...fields, ...removedFields]);
       if (trimmed.length) compacted += 1;
 
-      if (transcriptRemoved || credentialRemoved || trimmed.length) {
+      // Old dead entries stop paying rent in state.json: keep identity + cost
+      // evidence, drop the narrative/verification payloads (PI_COFFEE_HISTORY_SLIM_DAYS).
+      let slimmedHere = 0;
+      for (const meta of stale) if (this.slimOld(meta)) slimmedHere += 1;
+      slimmed += slimmedHere;
+
+      if (transcriptRemoved || credentialRemoved || trimmed.length || slimmedHere) {
         this.logWorkerEvent(id, "reclaim", {
           transcript: transcriptRemoved,
           credential: credentialRemoved,
-          fields: [...new Set([...(transcriptRemoved ? ["transcript"] : []), ...trimmed.flatMap(([, names]) => names)])],
+          fields: [...new Set([...(transcriptRemoved ? ["transcript"] : []), ...trimmed.flatMap(([, names]) => names), ...(slimmedHere ? ["slimmed"] : [])])],
         });
       }
     }
 
-    if (credentials || compacted || transcripts) {
+    if (credentials || compacted || transcripts || slimmed) {
       this.scheduleSave();
-      logLine("pi-coffee", `reclaimed ${credentials} credential(s), ${transcripts} transcript(s), compacted ${compacted} history entr${compacted === 1 ? "y" : "ies"}`);
+      logLine("pi-coffee", `reclaimed ${credentials} credential(s), ${transcripts} transcript(s), compacted ${compacted} history entr${compacted === 1 ? "y" : "ies"}, slimmed ${slimmed} entr${slimmed === 1 ? "y" : "ies"}`);
     }
-    return { credentials, compacted, transcripts };
+    return { credentials, compacted, transcripts, slimmed };
+  }
+
+  /**
+   * Reduce an old dead entry to identity + cost evidence. The narrative and
+   * verification payloads (transcript text, acceptance files, review verdicts,
+   * integration record, process ownership) stop paying rent in state.json once the
+   * session is far enough in the past, while cost, tokens, outcome, counters and
+   * branch metadata — everything the scoreboard, cost evidence and the session
+   * list read — stay. `PI_COFFEE_HISTORY_SLIM_DAYS=0` disables it.
+   */
+  private slimOld(meta: SessionMeta, now = Date.now()): boolean {
+    const days = this.config.historySlimDays;
+    if (days <= 0) return false;
+    const reference = meta.lastActivity ?? meta.createdAt;
+    if (now - reference <= days * 86_400_000) return false;
+    let trimmed = false;
+    for (const field of ["lastText", "lastEntryId", "context", "acceptance", "verification",
+      "integration", "candidateReview", "reviewAcceptance", "handoff", "workerProcess",
+      "lockRepoIdentity", "heldLocks", "shutdownUnconfirmed"] as const) {
+      if (meta[field] !== undefined) {
+        meta[field] = undefined;
+        trimmed = true;
+      }
+    }
+    if (meta.spec?.requirements?.length) {
+      meta.spec = { ...meta.spec, requirements: undefined };
+      trimmed = true;
+    }
+    if (!trimmed) return false;
+    meta.reclaimed = this.reclaimedMarker(meta, true, ["slimmed"]);
+    return true;
   }
 
   private reclaimedMarker(meta: SessionMeta, credential: boolean, fields: string[]): NonNullable<SessionMeta["reclaimed"]> {
@@ -883,7 +921,7 @@ export class Coordinator {
       branches = { deleted: [], retained: [], failure: error instanceof Error ? error.message : String(error) };
     }
 
-    const reclaimed = await this.reclaimStale(selected).catch(() => ({ credentials: 0, compacted: 0, transcripts: 0 }));
+    const reclaimed = await this.reclaimStale(selected).catch(() => ({ credentials: 0, compacted: 0, transcripts: 0, slimmed: 0 }));
 
     this.notifyWaiters();
     this.scheduleSave();
@@ -903,6 +941,7 @@ export class Coordinator {
       credentials_reclaimed: reclaimed.credentials,
       transcripts_reclaimed: reclaimed.transcripts,
       history_compacted: reclaimed.compacted,
+      history_slimmed: reclaimed.slimmed,
       evidence_removed: evidencePruned.removed,
       evidence_bytes: evidencePruned.bytes,
       remaining_live: this.runtimes.size,

@@ -83,6 +83,7 @@ checks persisted credentials before startup is installed.
 | `PI_COFFEE_AUTO_CLEAN` | `1` | Remove finished workers' worktrees automatically; branches are kept. |
 | `PI_COFFEE_WORKTREE_TTL_MIN` | `60` | Minutes a finished, idle worker is kept before the sweeper cleans it. |
 | `PI_COFFEE_WORKTREE_FINAL_TTL_MIN` | `10080` | Minutes a clean worktree of an unfinished or abandoned stopped worker is kept before final retention. `0` disables it; the branch is always kept. |
+| `PI_COFFEE_HISTORY_SLIM_DAYS` | `30` | Days after which a dead session's history entry is slimmed to identity + cost evidence: transcript text, acceptance files, verification/review/integration payloads and process ownership are dropped, while cost, tokens, outcome, counters and branch metadata stay. `0` disables it. |
 | `PI_COFFEE_DELETE_BRANCHES` | `0` | Default for the `delete_branch` flag on an explicit `pi_stop`. `pi_gc` ignores this. |
 
 ## Logs, audit and recovery

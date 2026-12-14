@@ -44,6 +44,8 @@ export interface Config {
   worktreeTtlMin: number;
   /** Final retention (minutes) before a clean worktree of an unfinished/abandoned session is removed (branch kept). 0 disables; default 7 days. */
   worktreeFinalTtlMin: number;
+  /** Days after which a dead session's history entry is slimmed to identity + cost evidence (0 disables; default 30). */
+  historySlimDays: number;
   /** How coordination surfaces handle detected secrets: reject the write or redact it. */
   secretPolicy: SecretPolicy;
   /** Rotate the hash-chained audit log once the active file reaches this size (MiB). */
@@ -194,7 +196,7 @@ function validateNumber(field: string, key: string, value: number, rules: Number
  */
 function resolveNumber(
   overrides: Partial<Config>,
-  field: "port" | "maxSessions" | "parallelWarnThreshold" | "worktreeTtlMin" | "worktreeFinalTtlMin" | "workerWarnMs" | "workerStallMs" | "workerIdleMs" | "auditMaxMb" | "evidenceTtlDays" | "evidenceKeepPerSession" | "evidenceMaxMb" | "evidenceMaxFileMb" | "validatorTimeoutMs" | "verifyTimeoutMs",
+  field: "port" | "maxSessions" | "parallelWarnThreshold" | "worktreeTtlMin" | "worktreeFinalTtlMin" | "historySlimDays" | "workerWarnMs" | "workerStallMs" | "workerIdleMs" | "auditMaxMb" | "evidenceTtlDays" | "evidenceKeepPerSession" | "evidenceMaxMb" | "evidenceMaxFileMb" | "validatorTimeoutMs" | "verifyTimeoutMs",
   key: string,
   fallback: number,
   rules: NumberRules,
@@ -439,6 +441,12 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       min: 0,
       max: Number.MAX_SAFE_INTEGER / 60000,
       description: "a non-negative integer (0 disables); minutes before a clean worktree of an unfinished/abandoned session is removed (branch kept)",
+    }),
+    historySlimDays: resolveNumber(overrides, "historySlimDays", "PI_COFFEE_HISTORY_SLIM_DAYS", 30, {
+      integer: true,
+      min: 0,
+      max: 3650,
+      description: "an integer number of days between 0 and 3650",
     }),
     workerWarnMs: resolveNumber(overrides, "workerWarnMs", "PI_COFFEE_WORKER_WARN_MS", 60_000,
       { integer: true, min: 1, max: 2_147_483_647, description: "a positive timer-safe integer" }),
