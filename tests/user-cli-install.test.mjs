@@ -17,7 +17,7 @@ function fixture(fn){
   fn(home);
  }finally{rmSync(home,{recursive:true,force:true});}
 }
-test('user pi runs outside checkout, preserves cwd/arguments and loads configured defaults',()=>fixture(home=>{
+test('user pi runs outside checkout, preserves cwd/arguments and loads the env file',()=>fixture(home=>{
  writeFileSync(join(home,'.zshrc'),'# existing user config\n');
  const {entry,binDir}=installCli({home,platform:'linux',shell:'/bin/zsh'});
  const envFile=join(home,'env');
@@ -28,10 +28,12 @@ test('user pi runs outside checkout, preserves cwd/arguments and loads configure
  const run=args=>JSON.parse(execFileSync(entry,args,{cwd:outside,env,encoding:'utf8'}));
  const normal=run(['message with spaces',"quote's",'$literal']);
  assert.equal(normal.cwd,outside);assert.equal(normal.key,'fixture-key');
- assert.deepEqual(normal.args,['--provider','fixture-provider','--model','fixture-model','--thinking','xhigh','message with spaces',"quote's",'$literal']);
+ // PI_COFFEE_* configures the daemon's workers only: the launcher passes arguments
+ // through untouched, and the interactive default lives in settings.json.
+ assert.deepEqual(normal.args,['message with spaces',"quote's",'$literal']);
  assert.deepEqual(run(['--model','other/model:high','hello']).args,['--model','other/model:high','hello']);
  assert.deepEqual(run(['--provider','other','--thinking','off']).args,['--provider','other','--thinking','off']);
- // Subcommands must never receive injected defaults in front, or pi treats them as prompts.
+ // Subcommands keep their exact arguments; nothing is ever injected in front.
  assert.deepEqual(run(['mcp','list']).args,['mcp','list']);
  assert.deepEqual(run(['list']).args,['list']);
  const shell=execFileSync('/bin/sh',['-c','pi --version'],{cwd:outside,env:{...env,PATH:binDir+':'+env.PATH},encoding:'utf8'}).trim();
