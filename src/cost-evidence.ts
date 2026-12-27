@@ -51,9 +51,9 @@ function optionalReference(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
 }
 
-function hasTokenUsage(tokens: CostSession["tokens"]): boolean {
-  if (!tokens || typeof tokens !== "object") return false;
-  return [tokens.input, tokens.output, tokens.cacheRead, tokens.cacheWrite, tokens.total]
+function hasTokenUsage(usage: CostSession["tokens"]): boolean {
+  if (!usage || typeof usage !== "object") return false;
+  return [usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.total]
     .some((value) => typeof value === "number" && Number.isFinite(value) && value > 0);
 }
 
@@ -168,7 +168,7 @@ export function summarizeCostEvidence(input: CostEvidenceInput) {
   const combinedTotal = combinedComplete ? workerSubtotal + (orchestratorTotal ?? 0) : null;
   if (combinedTotal !== null && !Number.isFinite(combinedTotal)) throw new Error("Combined cost total exceeds the finite numeric range");
   const tokenFields = ["input", "output", "cacheRead", "cacheWrite", "total"] as const;
-  const tokenActivity = Object.fromEntries(tokenFields.map((field) => {
+  const usage = Object.fromEntries(tokenFields.map((field) => {
     const missing_session_ids = sessions.filter((session) => !validAmount(session.tokens?.[field])).map((session) => session.id);
     const known_subtotal = sessions.reduce((sum, session) => sum + (validAmount(session.tokens?.[field]) ? session.tokens![field]! : 0), 0);
     return [field, { known_subtotal, complete: missing_session_ids.length === 0 && unknown_session_ids.length === 0, missing_session_ids }];
@@ -202,7 +202,7 @@ export function summarizeCostEvidence(input: CostEvidenceInput) {
     },
     orchestrator: { currency: orchestratorCurrency, total: orchestratorTotal, known_subtotals: { ...currencyTotals }, complete: orchestratorComplete, missing_session_ids: missingOrchestratorIds, excluded_record_ids: excludedRecordIds, sources: [...new Set(records.map((record) => record.source))], records },
     combined: { currency: combinedComplete ? workerCurrency : null, total: combinedTotal, complete: combinedComplete, reasons },
-    activity: { tokens: tokenActivity },
+    activity: { tokens: usage },
     note: "Costs include all selected worker outcomes and archived sessions. Manual, estimated and provider records retain their provenance. Coverage proves only which sessions records describe, not that every orchestrator turn was recorded. Token activity and partial cost evidence do not establish savings.",
   };
 }
