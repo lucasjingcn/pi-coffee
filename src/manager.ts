@@ -31,6 +31,8 @@ import { DockerSandbox, WORKER_EXTENSION, WORKER_SESSION_DIR, buildWorkerDockerP
 import { AcpClient } from "./runner-acp.js";
 import { checkedPr, observeLanding, type TrackedPr } from "./remote-delivery.js";
 import { GhClient, createGhRunner } from "./gh.js";
+import { GiteaClient } from "./gitea.js";
+import type { ForgeClient } from "./forge.js";
 import type { WorkerTransport } from "./runner.js";
 import {
   git,
@@ -206,6 +208,19 @@ interface Runtime {
   repoIdentity: string;
 }
 
+export interface TailResult {
+  entries: any[];
+  /** Newest leaf observed in the underlying transcript. */
+  leafId: string | null;
+  /** Safe cursor for the next incremental call; unchanged when there are no new entries. */
+  lastEntryId: string | null;
+  nextCursor: string | null;
+  /** True when more entries remain after the returned page. */
+  hasMore: boolean;
+  /** True when a first call without `since` omitted older entries to return the newest tail. */
+  truncatedBefore: boolean;
+}
+
 interface SpawnOptions {
   task?: string;
   repo?: string;
@@ -280,8 +295,8 @@ export class Coordinator {
   readonly audit: AuditLog;
   /** Docker sandbox backend when PI_COFFEE_SANDBOX=docker. */
   private readonly sandbox?: DockerSandbox;
-  /** GitHub CLI wrapper for PR/merge-queue operations. */
-  private readonly gh: GhClient;
+  /** Selected code-forge client for PR and merge-queue operations. */
+  private readonly gh: ForgeClient;
 
   private runtimes = new Map<string, Runtime>();
   private locks = new LockManager();
@@ -333,13 +348,15 @@ export class Coordinator {
     this.vault = new ControlVault(config.dataDir);
     this.store = new StateStore(join(config.dataDir, "state.json"));
     this.audit = new AuditLog({ dir: join(config.dataDir, "audit"), maxBytes: config.auditMaxMb * 1024 * 1024 });
-    this.gh = new GhClient(createGhRunner(config.ghBin), () => {
-      const env: NodeJS.ProcessEnv = { ...process.env };
-      delete env.GH_REPO;
-      if (!config.ghAllowEnvToken) delete env.GH_TOKEN;
-      if (config.ghToken) env.GH_TOKEN = config.ghToken;
-      return env;
-    });
+    this.gh = config.forge === "gitea"
+      ? new GiteaClient({ baseUrl: config.giteaUrl, token: config.giteaToken, remote: config.giteaRemote })
+      : new GhClient(createGhRunner(config.ghBin), () => {
+          const env: NodeJS.ProcessEnv = { ...process.env };
+          delete env.GH_REPO;
+          if (!config.ghAllowEnvToken) delete env.GH_TOKEN;
+          if (config.ghToken) env.GH_TOKEN = config.ghToken;
+          return env;
+        });
     if (config.sandbox === "docker") {
       this.sandbox = new DockerSandbox(
         { kind: "docker", image: config.sandboxImage, network: config.sandboxNetwork,
@@ -2565,12 +2582,24 @@ export class Coordinator {
   // Sessions: operations
   // -------------------------------------------------------------------------
 
-  async tail(id: string, since?: string, max = 40): Promise<{ entries: any[]; leafId: string | null }> {
+  async tail(id: string, since?: string, max = 40): Promise<TailResult> {
     const rt = this.get(id);
     const { entries, leafId } = await rt.client.getEntries(since);
-    const sliced = entries.slice(-max);
-    if (sliced.length > 0) rt.meta.lastEntryId = leafId ?? rt.meta.lastEntryId;
-    return { entries: sliced, leafId };
+    // A cursor-driven read must return the oldest unseen page. Returning the
+    // newest slice while handing out leafId as the cursor silently skipped the
+    // middle when callers polled with a small max. Without a cursor, keep the
+    // established tail behavior and explicitly report omitted older entries.
+    const sliced = since === undefined ? entries.slice(-max) : entries.slice(0, max);
+    const lastReturned = sliced.at(-1)?.id;
+    if (sliced.length > 0 && (typeof lastReturned !== "string" || !lastReturned)) {
+      throw new Error("transcript entry has no cursor id; cannot return a safe incremental page");
+    }
+    const nextCursor = typeof lastReturned === "string" ? lastReturned : since ?? null;
+    return {
+      entries: sliced, leafId, lastEntryId: nextCursor, nextCursor,
+      hasMore: since !== undefined && entries.length > sliced.length,
+      truncatedBefore: since === undefined && entries.length > sliced.length,
+    };
   }
 
   async diff(id: string): Promise<DiffSummary> {
@@ -2806,7 +2835,7 @@ export class Coordinator {
           const pr = await this.gh.viewPr(repo, input.pr_number);
           if (
             pr.number !== input.pr_number ||
-            pr.url !== (await this.gh.repoUrl(repo)) + "/pull/" + pr.number ||
+            pr.url !== await this.gh.pullUrl(repo, pr.number) ||
             pr.state !== "MERGED" ||
             pr.mergeCommit !== sha ||
             pr.baseRefName !== b.targetBranch ||
@@ -2837,7 +2866,7 @@ export class Coordinator {
         tree: v.tree,
         verificationId: v.id,
         at: Date.now(),
-        via: action === "merge" ? "local" : input.pr_number ? "github" : "external",
+        via: action === "merge" ? "local" : input.pr_number ? (this.config.forge === "gitea" ? "gitea" : "github") : "external",
         ...(input.pr_number ? { pr: input.pr_number, checks } : {}),
       };
       delete b.observed;
@@ -2898,8 +2927,12 @@ export class Coordinator {
       }
       const base = opts.base ?? proof.targetBranch;
       await this.integrationGate.assertCurrent(rt.meta, base);
-      await pushBranch(rt.meta.repo, this.config.ghRemote, rt.meta.branch);
-      const existing = await this.gh.findPr(rt.meta.repo, rt.meta.branch);
+      // Validate forge access and remote identity before any branch is pushed.
+      // A bad credential or a configured Gitea remote pointing at another host
+      // must not leave a stray remote branch behind.
+      await this.gh.findPr(rt.meta.repo, rt.meta.branch, base);
+      await pushBranch(rt.meta.repo, this.config.forge === "gitea" ? this.config.giteaRemote : this.config.ghRemote, rt.meta.branch);
+      const existing = await this.gh.findPr(rt.meta.repo, rt.meta.branch, base);
       const evidence = this.renderPrBody(rt, proof);
       const binding = { base, head: proof.workerSha, verificationId: proof.id, targetSha: proof.targetSha };
       if (existing) {
@@ -2995,12 +3028,14 @@ export class Coordinator {
     });
   }
 
-  async push(id: string, remote = "origin", branch?: string): Promise<string> {
+  async push(id: string, remote?: string, branch?: string): Promise<string> {
     const rt = this.get(id);
-    if (branch && branch !== rt.meta.branch && branch !== await currentBranch(rt.meta.repo)) {
+    const requested = branch?.trim();
+    if (requested && requested !== rt.meta.branch && requested !== await currentBranch(rt.meta.repo)) {
       throw new Error("pi_push may only push the controlled worker branch or the repository's current branch");
     }
-    return pushBranch(rt.meta.repo, remote, branch);
+    if (!this.config.allowPush) throw new Error("pushing is disabled (PI_COFFEE_ALLOW_PUSH=0)");
+    return pushBranch(rt.meta.repo, remote, requested || rt.meta.branch);
   }
 
   /** Run a shell command inside a worker's worktree (independent verification by Codex). */
@@ -3009,14 +3044,26 @@ export class Coordinator {
     command: string,
     timeoutMs = 600_000,
     login = false,
-  ): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  ): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; verificationPreserved?: boolean }> {
     const rt = this.get(id);
     this.assertUnfinished(rt);
     return this.withRepoGuard(rt, async () => {
-      rt.meta.verification = undefined;
-      rt.meta.integration = undefined;
-      rt.meta.candidateReview = undefined;
-      return runCommand(command, rt.meta.worktree, timeoutMs, login);
+      const hadProof = rt.meta.verification !== undefined;
+      const result = await runCommand(command, rt.meta.worktree, timeoutMs, login);
+      if (!hadProof) return result;
+      try {
+        // A diagnostic may be read-only. Keep proof only while the same
+        // candidate, evidence and target remain current. Review is an
+        // authorization step checked later by merge/finish, not proof validity.
+        await this.integrationGate.assertCurrent(rt.meta, rt.meta.verification!.targetBranch, Boolean(rt.meta.integration), false);
+        return { ...result, verificationPreserved: true };
+      } catch {
+        rt.meta.verification = undefined;
+        rt.meta.integration = undefined;
+        rt.meta.candidateReview = undefined;
+        this.scheduleSave();
+        return { ...result, verificationPreserved: false };
+      }
     });
   }
 
@@ -3355,8 +3402,8 @@ export class Coordinator {
     return this.board.read(board, key);
   }
 
-  boardLatest(board: string) {
-    return this.board.latest(board);
+  boardLatest(board: string, key?: string) {
+    return this.board.latest(board, key);
   }
 
   async setOutcome(

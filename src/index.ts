@@ -398,7 +398,7 @@ async function handleInternal(req: IncomingMessage, res: ServerResponse, url: UR
         if (!board) return sendJson(res, 400, { error: "board required" });
         const scopedBoard = workerSid ? coord.scopedBoardName(workerSid, board) : board;
         const key = url.searchParams.get("key") || body.key;
-        const entries = latest ? coord.boardLatest(scopedBoard) : coord.boardRead(scopedBoard, key);
+        const entries = latest ? coord.boardLatest(scopedBoard, key) : coord.boardRead(scopedBoard, key);
         return sendJson(res, 200, { entries: workerSid ? entries.map((entry) => ({ ...entry, board })) : entries });
       }
 

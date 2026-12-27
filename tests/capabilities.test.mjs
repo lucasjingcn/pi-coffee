@@ -12,7 +12,7 @@ test("capabilities payload advertises version, features and the exact tool order
   assert.deepEqual(payload.features, [...DAEMON_FEATURES]);
   assert.deepEqual(payload.internal_endpoints, ["/internal/hello"]);
   assert.equal(payload.workerStartupPolicy, "policy");
-  for (const feature of ["docker-sandbox", "acp-runner", "merge-queue", "dependency-gate", "landed-verification", "joint-delivery", "historical-proofs", "worker-pricing"]) {
+  for (const feature of ["docker-sandbox", "acp-runner", "pull-requests", "gitea-forge", "merge-queue", "dependency-gate", "landed-verification", "joint-delivery", "historical-proofs", "worker-pricing"]) {
     assert.ok(payload.features.includes(feature));
   }
 });

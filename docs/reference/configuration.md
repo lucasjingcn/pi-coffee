@@ -97,15 +97,19 @@ checks persisted credentials before startup is installed.
 | `PI_COFFEE_RECOVER_ON_START` | `1` | Auto-resume sessions that were active when the daemon crashed. `0` leaves them stopped for an explicit `pi_resume`. |
 | `PI_COFFEE_SECRET_POLICY` | `reject` | How coordination surfaces handle detected secrets: `reject` fails the write, `redact` replaces the span with a marker. |
 
-## GitHub integration
+## Pull requests and merge queue
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PI_COFFEE_ALLOW_PUSH` | `0` | Explicit opt-in for `pi_pr` and merge-queue pushes. |
+| `PI_COFFEE_ALLOW_PUSH` | `0` | Explicit opt-in for `pi_push`, `pi_pr` and merge-queue pushes. |
+| `PI_COFFEE_FORGE` | `github` | Forge used by `pi_pr` and merge-queue delivery: `github` (through `gh`) or `gitea` (native REST API). See [Gitea integration](../integrations/gitea.md). |
 | `PI_COFFEE_GH_BIN` | `gh` | GitHub CLI path for `pi_pr`. |
 | `PI_COFFEE_GH_REMOTE` | `origin` | Remote pushed by `pi_pr`. |
 | `PI_COFFEE_PR_LABEL` | `pi-coffee` | Label applied to created PRs. |
-| `PI_COFFEE_PR_MERGE_METHOD` | `squash` | Merge method requested from the GitHub merge queue: `squash`, `merge` or `rebase` (must match the repository merge-queue rules). |
+| `PI_COFFEE_PR_MERGE_METHOD` | `squash` | Merge method requested from GitHub or Gitea: `squash`, `merge` or `rebase` (must match repository policy). |
 | `PI_COFFEE_GH_TOKEN` | *(empty)* | Token passed to `gh` as `GH_TOKEN` (never argv). |
 | `PI_COFFEE_GH_ALLOW_ENV_TOKEN` | `0` | Allow an ambient `GH_TOKEN` to reach `gh` when no explicit token is set. |
+| `PI_COFFEE_GITEA_URL` | *(empty)* | Required for `PI_COFFEE_FORGE=gitea`: Gitea HTTP(S) origin, optionally including a base path, without credentials, query or fragment. |
+| `PI_COFFEE_GITEA_REMOTE` | `PI_COFFEE_GH_REMOTE`, then `origin` | Git remote whose fetch URL identifies the Gitea owner/repository. Its host must match `PI_COFFEE_GITEA_URL`. |
+| `PI_COFFEE_GITEA_TOKEN` | *(empty)* | Required for `PI_COFFEE_FORGE=gitea`: personal access token sent only in the `Authorization` header. |
 | `PI_COFFEE_DASHBOARD_ACTIONS` | `0` | Opt-in write actions in the dashboard (send/finish/merge/stop); requires `PI_COFFEE_TOKEN`. |

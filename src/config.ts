@@ -95,13 +95,21 @@ export interface Config {
   runner: "pi" | "acp";
   /** ACP agent argv used when runner=acp (or when a spec selects ACP without a command). */
   acpCommand: string[];
+  /** Code forge used by pi_pr, merge-queue mode and PR-backed confirmations. */
+  forge: "github" | "gitea";
   /** GitHub CLI path used by pi_pr / merge-queue mode. */
   ghBin: string;
-  /** Remote pushed by pi_pr. */
+  /** Remote pushed by pi_pr when forge=github. */
   ghRemote: string;
+  /** Gitea web/API origin, for example http://gitea.example.test:3000. */
+  giteaUrl: string;
+  /** Remote pushed by pi_pr when forge=gitea. */
+  giteaRemote: string;
+  /** Gitea personal access token; sent only in the Authorization header. */
+  giteaToken: string;
   /** Label applied to created PRs. */
   prLabel: string;
-  /** Merge method requested from the GitHub merge queue (default squash). */
+  /** Merge method requested from the forge (default squash). */
   prMergeMethod: "squash" | "merge" | "rebase";
   /** Optional token passed to gh as GH_TOKEN (never argv). */
   ghToken: string;
@@ -285,7 +293,18 @@ function resolveRunner(overrides: Partial<Config>): "pi" | "acp" {
   return override ?? raw;
 }
 
-/** Merge-queue method: only the three flags `gh pr merge` understands. */
+/** PR forge: GitHub through gh by default, or Gitea's native REST API. */
+function resolveForge(overrides: Partial<Config>): "github" | "gitea" {
+  const override = overrides.forge;
+  if (override !== undefined && override !== "github" && override !== "gitea") {
+    invalid("forge", "PI_COFFEE_FORGE", 'expected "github" or "gitea"');
+  }
+  const raw = env("PI_COFFEE_FORGE") ?? "github";
+  if (raw !== "github" && raw !== "gitea") invalid("forge", "PI_COFFEE_FORGE", 'expected "github" or "gitea"');
+  return override ?? raw;
+}
+
+/** Merge-queue method supported by both GitHub and Gitea native clients. */
 function resolvePrMergeMethod(overrides: Partial<Config>): "squash" | "merge" | "rebase" {
   const override = overrides.prMergeMethod;
   if (override !== undefined && override !== "squash" && override !== "merge" && override !== "rebase") {
@@ -510,8 +529,12 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     dockerBin: overrides.dockerBin ?? env("PI_COFFEE_DOCKER_BIN") ?? "docker",
     runner: resolveRunner(overrides),
     acpCommand: resolveAcpCommand(overrides),
+    forge: resolveForge(overrides),
     ghBin: overrides.ghBin ?? env("PI_COFFEE_GH_BIN") ?? "gh",
     ghRemote: overrides.ghRemote ?? env("PI_COFFEE_GH_REMOTE") ?? "origin",
+    giteaUrl: overrides.giteaUrl ?? env("PI_COFFEE_GITEA_URL") ?? "",
+    giteaRemote: overrides.giteaRemote ?? env("PI_COFFEE_GITEA_REMOTE") ?? env("PI_COFFEE_GH_REMOTE") ?? "origin",
+    giteaToken: overrides.giteaToken ?? env("PI_COFFEE_GITEA_TOKEN") ?? "",
     prLabel: overrides.prLabel ?? env("PI_COFFEE_PR_LABEL") ?? "pi-coffee",
     prMergeMethod: resolvePrMergeMethod(overrides),
     ghToken: overrides.ghToken ?? env("PI_COFFEE_GH_TOKEN") ?? "",
@@ -524,6 +547,15 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   };
 
   if (base.workerStallMs <= base.workerWarnMs) invalid("workerStallMs", "PI_COFFEE_WORKER_STALL_MS", "must exceed workerWarnMs");
+  if (base.forge === "gitea") {
+    let gitea: URL | undefined;
+    try { gitea = new URL(base.giteaUrl); } catch { /* reported below */ }
+    if (!gitea || (gitea.protocol !== "http:" && gitea.protocol !== "https:") || gitea.username || gitea.password || gitea.search || gitea.hash) {
+      invalid("giteaUrl", "PI_COFFEE_GITEA_URL", "expected an http(s) base URL without credentials, query or fragment");
+    }
+    if (!base.giteaToken.trim()) invalid("giteaToken", "PI_COFFEE_GITEA_TOKEN", "is required when PI_COFFEE_FORGE=gitea");
+    if (!base.giteaRemote.trim()) invalid("giteaRemote", "PI_COFFEE_GITEA_REMOTE", "must name a Git remote when PI_COFFEE_FORGE=gitea");
+  }
   if (base.sandbox === "docker" && base.sandboxImage.trim() === "") {
     invalid("sandboxImage", "PI_COFFEE_SANDBOX_IMAGE", "is required when PI_COFFEE_SANDBOX=docker");
   }

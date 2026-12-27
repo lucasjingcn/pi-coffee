@@ -102,7 +102,7 @@ Cursor）用 `node scripts/register-clients.mjs` 连接，它会打印确切命�
 5. **逐条确认。** `pi_review` 为每条硬性要求记录结论，为每个被改动的既有测试记录批准理由，绑定到那次
    验收。
 6. **合并。** `pi_merge` 会拒绝：提交变了、验收失败或超时、工作树脏、越范围改动、缺少审查。显式允许
-   推送时可以用 `pi_pr` 和 GitHub merge queue。
+   推送时可以用 `pi_pr`，通过配置选择 GitHub 或原生 Gitea。
 7. **收尾。** `pi_finish` 记录结局；`pi_report` 和 `pi_metrics` 看一次做对的比例和成本；`pi_gc` 回收
    不再需要的资源。
 
@@ -117,17 +117,17 @@ Cursor）用 `node scripts/register-clients.mjs` 连接，它会打印确切命�
 | `pi_wait` | 阻塞等待 worker 停下、提出疑问，或出现新的交接通知。 |
 | `pi_status` | 查看一个或多个会话的简明状态和待回答的问题。 |
 | `pi_list` | 列出会话，可限定为本聊天自己的 session id。 |
-| `pi_tail` | 增量读取 worker 转录。 |
+| `pi_tail` | 增量读取 worker 转录，返回无损游标和截断标记。 |
 | `pi_diff` | 查看 worker 分支已提交、未提交和未跟踪的改动。 |
 | `pi_commit` | 提交 worker worktree 里的全部改动。 |
 | `pi_verify` | 针对精确候选跑验收命令或校验链，并记录证据。 |
 | `pi_evidence` | 列出、读取或重新校验 `pi_verify` 写下的证据包。 |
 | `pi_batch` | 为同一需求下的多名 worker [登记采纳、联合验收并核对实际交付](docs/reference/delivery.md)。 |
 | `pi_review` | 记录逐条要求的结论，以及既有测试改动的批准理由。 |
-| `pi_merge` | 只有当前有效证据、范围合规、工作树干净时才合并。 |
-| `pi_pr` | 推送已验证分支，创建或复用带证据摘要的 GitHub PR。 |
-| `pi_push` | 推送当前分支或指定分支到远端。 |
-| `pi_exec` | 在 worker worktree 里跑诊断命令，永远不算合并证据。 |
+| `pi_merge` | 当前证据有效时本地合入，或通过配置的 GitHub/Gitea 远端排队合并。 |
+| `pi_pr` | 推送已验证分支，创建或复用带证据的 GitHub 或[原生 Gitea](docs/integrations/gitea.md) PR。 |
+| `pi_push` | 需 `PI_COFFEE_ALLOW_PUSH=1`；默认推 worker 分支并遵循 Git 远端优先级，多远端无默认时拒绝猜测。 |
+| `pi_exec` | 跑诊断命令；只读保留证据，持久改动会让旧证据失效。 |
 | `pi_answer` | 回答 worker 待处理的问题。 |
 | `pi_stop` | 提前停止未完成的 worker，可选择删除 worktree 和分支。 |
 | `pi_resume` | 用原有转录恢复已停止但未完成的 worker，而不是重新派发。 |
@@ -142,7 +142,7 @@ Cursor）用 `node scripts/register-clients.mjs` 连接，它会打印确切命�
 | `pi_message` | 给 worker 发持久消息，返回基于落盘状态的读取回执。 |
 | `pi_inbox` | 读取发给 worker 的消息。 |
 | `pi_board_post` | 发布共享的事实、决定或接口约定。 |
-| `pi_board_read` | 读取共享看板；`latest=true` 每个 key 只取最新值。 |
+| `pi_board_read` | 读取共享看板；`key` 加 `latest=true` 只取该 key 的最新值。 |
 | `pi_recover_control` | 持有本聊天 `scope_key` 时恢复丢失的 worker 控制键。 |
 | `pi_drain` | 重启前排空 daemon：暂停新派发，运行中的 worker 自然结束。 |
 | `pi_gc` | 回收选定的已停止工作，只删除已证明合并的分支。 |
@@ -173,7 +173,7 @@ worker 写文件之前先声明。`edit` 和 `write` 声明目标文件；`bash`
 | `PI_COFFEE_DATA_DIR` | `~/.pi-coffee` | daemon 状态：锁、邮箱、看板、元数据、证据、审计日志。 |
 | `PI_COFFEE_TOKEN` | *(无)* | `/mcp` 和 `/internal/*` 的共享密钥。 |
 | `PI_COFFEE_SANDBOX` | `worktree` | 执行后端：`worktree` 或 `docker`。 |
-| `PI_COFFEE_ALLOW_PUSH` | `0` | 显式允许 `pi_pr` 和 merge queue 推送。 |
+| `PI_COFFEE_ALLOW_PUSH` | `0` | 显式允许 `pi_push`、`pi_pr` 和 merge queue 推送。 |
 | `PI_COFFEE_WORKER_PLUGINS` | *(空)* | worker 可继承的全局插件 glob 白名单。 |
 
 全部 50 多个变量、校验规则和 env 文件优先级见

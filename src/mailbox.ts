@@ -143,11 +143,11 @@ export class Board {
     return this.entries.filter((e) => (!board || e.board === board) && (!key || e.key === key));
   }
 
-  /** Latest entry per key for a board. */
-  latest(board: string): BoardEntry[] {
+  /** Latest entry per key for a board, optionally restricted to one key. */
+  latest(board: string, key?: string): BoardEntry[] {
     const latestByKey = new Map<string, BoardEntry>();
     for (const entry of this.entries) {
-      if (entry.board === board) latestByKey.set(entry.key, entry);
+      if (entry.board === board && (!key || entry.key === key)) latestByKey.set(entry.key, entry);
     }
     return [...latestByKey.values()];
   }

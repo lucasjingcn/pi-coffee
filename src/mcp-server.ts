@@ -652,7 +652,7 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       annotations: { readOnlyHint: true },
       title: "Tail a worker transcript",
       description:
-        "Incrementally read session entries. Pass the lastEntryId from a previous call as `since` to get only new entries (cheap polling).",
+        "Read session entries with a lossless incremental cursor. For polling, pass the returned `nextCursor` (also exposed as `lastEntryId`) as `since`: each call returns the oldest unseen page up to `max`, with hasMore=true when more remain. Without `since`, returns the newest page and marks truncatedBefore when older entries were omitted. `leafId` is the transcript's newest leaf and is not a page cursor.",
       inputSchema: {
         session_id: z.string(),
         since: z.string().optional(),
@@ -773,7 +773,7 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
 
   server.registerTool("pi_batch", {
     title:"Hand off and verify a joint delivery",
-    description:"Use handoff with controlled members of one demand, adoption decisions, joint requirements and acceptance_command. Use batch_id and all control_keys for each subsequent action. Verify, review the exact verification_id, then merge locally or confirm an externally merged SHA (optionally check a GitHub PR). Status reads the record. Cancel releases undelivered members.",
+    description:"Use handoff with controlled members of one demand, adoption decisions, joint requirements and acceptance_command. Use batch_id and all control_keys for each subsequent action. Verify, review the exact verification_id, then merge locally or confirm an externally merged SHA (optionally check a PR on the configured GitHub or Gitea forge). Status reads the record. Cancel releases undelivered members.",
     annotations: { readOnlyHint: false, openWorldHint: true },
     inputSchema:batchInput,
   }, async input => {
@@ -793,7 +793,7 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
         control_key: z.string().optional(),
         into: z.string().optional().describe("Target branch in the main repo (default: current)"),
         no_ff: z.boolean().optional(),
-        mode: z.enum(["local", "merge-queue"]).optional().describe("local (default) merges locally; merge-queue queues the PR with the GitHub merge queue"),
+        mode: z.enum(["local", "merge-queue"]).optional().describe("local (default) merges locally; merge-queue requests GitHub merge queue or Gitea auto-merge after the selected forge's required checks pass"),
       },
     },
     async ({ session_id, control_key, into, no_ff, mode }) => {
@@ -807,7 +807,7 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
     "pi_pr",
     {
       title: "Create a pull request",
-      description: "Push the verified worker branch and create (or reuse) a GitHub PR whose body carries the verification id, candidate SHAs and evidence manifest hash. Requires PI_COFFEE_ALLOW_PUSH=1 and current successful pi_verify evidence.",
+      description: "Push the verified worker branch to the configured forge remote and create (or reuse) a GitHub or native Gitea PR whose body carries the verification id, candidate SHAs and evidence manifest hash. Select the forge with PI_COFFEE_FORGE. Requires PI_COFFEE_ALLOW_PUSH=1 and current successful pi_verify evidence.",
       annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
       inputSchema: {
         session_id: z.string(),
@@ -829,13 +829,13 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
     {
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       title: "Push a branch",
-      description: "Push the main repo's current branch (or an explicit branch) to a remote.",
+      description: "Push the controlled worker branch by default (or an explicit worker/current branch) to a remote. Requires PI_COFFEE_ALLOW_PUSH=1. When remote is omitted, use branch.<name>.pushRemote, then remote.pushDefault, then branch.<name>.remote; with several remotes and no default, fail closed instead of guessing origin.",
       inputSchema: { session_id: z.string(), control_key: z.string().optional(), control_keys: z.record(z.string(), z.string()).optional(), remote: z.string().optional(), branch: z.string().optional() },
     },
     async ({ session_id, control_key, control_keys, remote, branch }) => {
       coord.assertControl(session_id, control_key);
       coord.assertControlsForActiveRepo(session_id, { ...control_keys, [session_id]: control_key ?? "" });
-      return json({ result: await coord.push(session_id, remote ?? "origin", branch) });
+      return json({ result: await coord.push(session_id, remote, branch) });
     },
   );
 
@@ -845,7 +845,7 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       title: "Run a command in a worker's worktree",
       description:
-        "Execute a shell command (e.g. the acceptance test/build) inside a worker's worktree and return exit code, stdout, stderr. Use this to verify a worker's work yourself before merging.",
+        "Execute a shell command in a worker's worktree and return exit code, stdout, stderr. A read-only command preserves current verification evidence and any existing review while candidate, evidence, target and contract still match; review remains required later where the normal gate requires it. A persistent worktree, branch, evidence or contract change invalidates proof. The response reports verificationPreserved when proof existed. This is a diagnostic and never creates verification evidence.",
       inputSchema: {
         session_id: z.string(),
         control_key: z.string().optional(),
@@ -1044,12 +1044,12 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
     {
       annotations: { readOnlyHint: true },
       title: "Read the shared board",
-      description: "Read board entries. Pass latest=true to get only the newest entry per key.",
+      description: "Read board entries. Pass latest=true to get the newest entry per key, or combine key with latest=true for the newest entry of that key only.",
       inputSchema: { board: z.string(), key: z.string().optional(), latest: z.boolean().optional(), scope_key: z.string().optional() },
     },
     async ({ board, key, latest, scope_key }) => {
       const target = scope_key ? `${createHash("sha256").update(scope_key).digest("hex")}:${board}` : board;
-      const entries = latest ? coord.boardLatest(target) : coord.boardRead(target, key);
+      const entries = latest ? coord.boardLatest(target, key) : coord.boardRead(target, key);
       return json({ entries: scope_key ? entries.map((entry) => ({ ...entry, board })) : entries });
     },
   );

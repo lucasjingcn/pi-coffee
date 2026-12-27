@@ -435,7 +435,27 @@ export async function mergeBranch(
   return { ok: outcome.ok, branch, into, conflicts, output, targetDirty };
 }
 
-export async function pushBranch(repo: string, remote = "origin", branch?: string): Promise<string> {
+async function pushTarget(repo: string, branch: string, explicit?: string): Promise<string> {
+  if (explicit?.trim()) return explicit.trim();
+  const config = async (key: string): Promise<string> => {
+    try {
+      return (await git(repo, ["config", "--get", key], 20_000)).trim();
+    } catch {
+      return "";
+    }
+  };
+  for (const key of [`branch.${branch}.pushRemote`, "remote.pushDefault", `branch.${branch}.remote`]) {
+    const value = await config(key);
+    if (value && value !== ".") return value;
+  }
+  const remotes = (await git(repo, ["remote"], 20_000)).split(/\r?\n/).map((name) => name.trim()).filter(Boolean);
+  if (remotes.length === 1) return remotes[0];
+  if (remotes.length === 0) throw new Error("no Git remote is configured; configure a remote before pushing");
+  throw new Error(`multiple Git remotes are configured (${remotes.join(", ")}); pass remote explicitly or configure remote.pushDefault`);
+}
+
+export async function pushBranch(repo: string, remote?: string, branch?: string): Promise<string> {
   const target = branch ?? (await currentBranch(repo));
-  return git(repo, ["push", remote, target], 600_000);
+  const selected = await pushTarget(repo, target, remote);
+  return git(repo, ["push", selected, target], 600_000);
 }

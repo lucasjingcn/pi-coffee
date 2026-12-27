@@ -9,6 +9,7 @@ export const DAEMON_FEATURES = [
   "docker-sandbox",
   "acp-runner",
   "pull-requests",
+  "gitea-forge",
   "merge-queue",
   "landed-verification",
   "joint-delivery",

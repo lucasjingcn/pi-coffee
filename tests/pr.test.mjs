@@ -163,11 +163,13 @@ test("PR operations are refused without PI_COFFEE_ALLOW_PUSH", () =>
   }, { allowPush: false }));
 
 test("gh failures surface without recording a PR", () =>
-  fixture(async ({ c, meta }) => {
+  fixture(async ({ c, meta, bare }) => {
     await c.verify("s1");
     process.env.FAKE_GH_FAIL = "1";
     await assert.rejects(c.createPr("s1"), /gh pr list failed: gh auth failed/);
     assert.equal(meta.pr, undefined);
+    const branches = execFileSync("git", ["-C", bare, "branch", "--list", "pi/test"], { encoding: "utf8" }).trim();
+    assert.equal(branches, "", "a forge preflight failure must happen before a remote branch is pushed");
   }));
 
 

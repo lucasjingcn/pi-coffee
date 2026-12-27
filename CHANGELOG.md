@@ -4,6 +4,33 @@ All notable changes to pi-coffee are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-28
+
+### Added
+
+- Native Gitea pull requests through the REST API. `PI_COFFEE_FORGE=gitea` selects
+  `PI_COFFEE_GITEA_URL`, `PI_COFFEE_GITEA_REMOTE` and `PI_COFFEE_GITEA_TOKEN` for
+  `pi_pr` and merge-queue delivery without invoking `gh`. Exact-head commit statuses
+  and pull-request Actions runs are both required, paginated and checked again before
+  any Gitea merge request. GitHub remains the default forge.
+- `gitea-forge` in the daemon capability list.
+
+### Fixed
+
+- `pi_push` now uses the controlled worker branch by default and follows
+  `branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`, then a
+  sole remote. Multiple remotes without a configured default fail closed instead of
+  pushing `origin`; explicit remotes still win. `PI_COFFEE_ALLOW_PUSH=1` is now
+  required for every direct push as well as PR and merge-queue pushes. PR creation
+  validates forge access and remote identity before pushing a branch.
+- `pi_tail` returns a lossless incremental `nextCursor`/`lastEntryId`, `hasMore` and
+  initial `truncatedBefore`; `leafId` is no longer misused as a page cursor.
+- `pi_board_read` applies `key` together with `latest=true`, so one key no longer
+  returns another key's latest entry.
+- `pi_exec` preserves current verification, review and integration state after a
+  read-only diagnostic. A persistent worktree, contract, target or evidence change
+  invalidates it and reports `verificationPreserved: false`.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

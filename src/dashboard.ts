@@ -729,7 +729,7 @@ async function serve(coord: Coordinator, url: URL, res: ServerResponse, actions 
 
   const sinceRaw = url.searchParams.get("since");
   const since = sinceRaw && sinceRaw.trim() ? sinceRaw : undefined;
-  let tailed: { entries: unknown[]; leafId: string | null };
+  let tailed: { entries: unknown[]; leafId: string | null; lastEntryId?: string | null; nextCursor?: string | null; hasMore?: boolean; truncatedBefore?: boolean };
   try {
     tailed = limit.max === undefined ? await coord.tail(id, since) : await coord.tail(id, since, limit.max);
   } catch (error) {
@@ -737,7 +737,11 @@ async function serve(coord: Coordinator, url: URL, res: ServerResponse, actions 
     throw error;
   }
   return sendJson(res, 200, { session: id, since: since ?? null, max: limit.max ?? null,
-    entries: tailed.entries, leafId: tailed.leafId });
+    entries: tailed.entries, leafId: tailed.leafId,
+    ...(tailed.lastEntryId === undefined ? {} : { lastEntryId: tailed.lastEntryId }),
+    ...(tailed.nextCursor === undefined ? {} : { nextCursor: tailed.nextCursor }),
+    ...(tailed.hasMore === undefined ? {} : { hasMore: tailed.hasMore }),
+    ...(tailed.truncatedBefore === undefined ? {} : { truncatedBefore: tailed.truncatedBefore }) });
 }
 
 /**

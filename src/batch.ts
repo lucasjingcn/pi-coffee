@@ -79,7 +79,7 @@ const receipt = z.object({
   tree: sha,
   verificationId: z.string().uuid(),
   at: z.number().finite(),
-  via: z.enum(["local", "external", "github"]),
+  via: z.enum(["local", "external", "github", "gitea"]),
   pr: z.number().int().positive().optional(),
   checks: paths.optional(),
 });
@@ -185,7 +185,7 @@ export function restoreBatches(raw: unknown, history: SessionMeta[]): Batch[] {
         !v ||
         b.receipt.verificationId !== v.id ||
         b.receipt.tree !== v.tree ||
-        (b.receipt.via === "github" && (!b.receipt.pr || !b.receipt.checks)) ||
+        ((b.receipt.via === "github" || b.receipt.via === "gitea") && (!b.receipt.pr || !b.receipt.checks)) ||
         b.observed ||
         metas.some((m) => m.outcome !== "handed_off" || closed.has(m.id))
       )

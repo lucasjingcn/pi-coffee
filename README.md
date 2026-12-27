@@ -110,8 +110,8 @@ pi_finish with outcome success_first.
 5. **Approve requirements.** `pi_review` records one verdict per hard requirement and one reason per
    changed existing test file, bound to that verification.
 6. **Merge.** `pi_merge` refuses a changed commit, a failed or timed-out run, a dirty checkout, a scope
-   violation, or a missing review. `pi_pr` and the GitHub merge queue are available when pushing is
-   explicitly allowed.
+   violation, or a missing review. `pi_pr` supports GitHub and native Gitea through the configured
+   forge when pushing is explicitly allowed.
 7. **Close.** `pi_finish` records the outcome; `pi_report` and `pi_metrics` show what landed first
    try; `pi_gc` reclaims what is no longer needed.
 
@@ -127,17 +127,17 @@ The full reference — arguments, gates, edge cases — is in
 | `pi_wait` | Block for a settled worker, a question, or a new handoff notice. |
 | `pi_status` | Show concise state and pending questions for one or more sessions. |
 | `pi_list` | List sessions, optionally limited to the ids from this chat. |
-| `pi_tail` | Read a worker transcript incrementally. |
+| `pi_tail` | Read a worker transcript incrementally with a lossless cursor and truncation flags. |
 | `pi_diff` | Show committed, uncommitted and untracked changes for a worker branch. |
 | `pi_commit` | Stage and commit everything in a worker's worktree. |
 | `pi_verify` | Run the acceptance command or validator chain against the exact candidate and record evidence. |
 | `pi_evidence` | List, read or re-hash the durable evidence bundle written by `pi_verify`. |
 | `pi_batch` | [Verify and deliver one demand](docs/reference/delivery.md) with multiple controlled workers. |
 | `pi_review` | Record per-requirement verdicts and approvals for changed existing tests. |
-| `pi_merge` | Merge only with current passing evidence, valid scope and clean checkouts. |
-| `pi_pr` | Push a verified branch and open or reuse a GitHub PR carrying the evidence summary. |
-| `pi_push` | Push the current branch, or an explicit one, to a remote. |
-| `pi_exec` | Run a diagnostic shell command in a worker's worktree. Never merge evidence. |
+| `pi_merge` | Merge locally with current evidence, or queue through the configured GitHub/Gitea forge. |
+| `pi_pr` | Push a verified branch and open or reuse a GitHub or [native Gitea](docs/integrations/gitea.md) PR with evidence. |
+| `pi_push` | With `PI_COFFEE_ALLOW_PUSH=1`, push the worker branch by Git remote precedence; ambiguous multi-remote pushes fail closed. |
+| `pi_exec` | Run a diagnostic shell command; read-only calls preserve proof and persistent changes invalidate it. |
 | `pi_answer` | Answer a worker's pending question. |
 | `pi_stop` | Stop an unfinished worker early, optionally removing its worktree and branch. |
 | `pi_resume` | Restart a stopped, unfinished worker on its own transcript instead of re-dispatching. |
@@ -152,7 +152,7 @@ The full reference — arguments, gates, edge cases — is in
 | `pi_message` | Send durable mail to a worker, with a persisted read-back receipt. |
 | `pi_inbox` | Read mail addressed to a worker. |
 | `pi_board_post` | Post a shared fact, decision or interface contract. |
-| `pi_board_read` | Read the shared board; `latest=true` returns the newest value per key. |
+| `pi_board_read` | Read the shared board; combine `key` with `latest=true` for that key's newest value. |
 | `pi_recover_control` | Recover a lost worker control key with this chat's scope key. |
 | `pi_drain` | Drain the daemon before a restart; new spawns pause, running workers finish. |
 | `pi_gc` | Reclaim selected stopped work, and delete only branches whose integration is proven. |
@@ -186,8 +186,8 @@ Everything is set through `PI_COFFEE_*` environment variables, read from the pri
 | `PI_COFFEE_DATA_DIR` | `~/.pi-coffee` | Daemon state: locks, mailbox, board, metadata, evidence, audit log. |
 | `PI_COFFEE_TOKEN` | *(none)* | Shared secret for `/mcp` and `/internal/*`. |
 | `PI_COFFEE_SANDBOX` | `worktree` | Execution backend: `worktree` or `docker`. |
-| `PI_COFFEE_ALLOW_PUSH` | `0` | Explicit opt-in for `pi_pr` and merge-queue pushes. |
-| `PI_COFFEE_PR_MERGE_METHOD` | `squash` | Merge method for the GitHub merge queue: `squash`, `merge` or `rebase`. |
+| `PI_COFFEE_ALLOW_PUSH` | `0` | Explicit opt-in for `pi_push`, `pi_pr` and merge-queue pushes. |
+| `PI_COFFEE_PR_MERGE_METHOD` | `squash` | Merge method for GitHub or Gitea: `squash`, `merge` or `rebase`. |
 | `PI_COFFEE_WORKER_PLUGINS` | *(empty)* | Glob allowlist of global plugins a worker may inherit. |
 
 All 50+ variables, their validation rules and the env-file precedence are in

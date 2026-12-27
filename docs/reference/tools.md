@@ -27,7 +27,7 @@ operator paths.
 | Tool | What it does |
 |---|---|
 | `pi_status` / `pi_list` | Concise state and pending questions, including `control_required`. Pass `session_ids` to `pi_list` to see only your workstreams, including stopped history; `detail=full` adds the contract, transcript excerpt, verification and integration records. |
-| `pi_tail` | Reads a worker transcript incrementally by passing the previous `lastEntryId` as `since`. |
+| `pi_tail` | Reads a worker transcript incrementally. Pass the returned `nextCursor` (also exposed as `lastEntryId`) as `since`; each call returns the oldest unseen page up to `max`, with `hasMore=true` when more remain. An initial call without `since` returns the newest page and sets `truncatedBefore=true` when older entries were omitted. `leafId` reports the underlying newest leaf and is not a cursor. |
 | `pi_diff` | Committed, uncommitted and untracked changes for a worker branch. |
 | `pi_verify` | Runs the fixed acceptance command or the `spec.validators` chain (ordered, per-validator timeout, required/optional, artifact globs) against the exact worker + target candidate. Records per-step exit codes, timeouts, output and commit/tree evidence, and writes a durable bundle (manifest, hashes, per-validator logs, artifacts, diff) under `<PI_COFFEE_DATA_DIR>/evidence/<session>/<verification>/`. The result carries the `evidence` reference. Failed, stale or restarted evidence cannot authorize integration. For a merged PR with a different tree, sync the target and use `landed=true` to verify the actual commit and review again. |
 | `pi_evidence` | `action: list\|get\|verify` (default `list`): inspects the durable bundle written by `pi_verify`; `verify` recomputes every file sha256 and reports mismatches. Read-only. |
@@ -43,9 +43,9 @@ operator paths.
 | Tool | What it does |
 |---|---|
 | `pi_commit` | Stages and commits everything in a worker's worktree. |
-| `pi_merge` | Merges only with current passing candidate evidence, valid scope and digests, and clean, settled worker and target checkouts. `mode=merge-queue` instead queues the PR through the GitHub merge queue (requires `pi_pr` and `PI_COFFEE_ALLOW_PUSH=1`). A changed source or target requires reverification. |
-| `pi_pr` | Pushes the verified worker branch and creates or reuses a GitHub PR whose body carries the verification id, candidate SHAs and evidence manifest hash. Requires `PI_COFFEE_ALLOW_PUSH=1` and current successful `pi_verify` evidence. Idempotent per branch. |
-| `pi_push` | Pushes the current branch or an explicit one to a remote. |
+| `pi_merge` | Merges only with current passing candidate evidence, valid scope and digests, and clean, settled worker and target checkouts. `mode=merge-queue` requests the GitHub merge queue or, with `PI_COFFEE_FORGE=gitea`, checks exact-head commit statuses and Actions then requests Gitea auto-merge (requires `pi_pr` and `PI_COFFEE_ALLOW_PUSH=1`). A changed source or target requires reverification. |
+| `pi_pr` | Pushes the verified worker branch and creates or reuses a PR on the configured forge. The body carries the verification id, candidate SHAs and evidence manifest hash. GitHub uses `gh`; Gitea uses its native REST API with `PI_COFFEE_GITEA_URL`, `PI_COFFEE_GITEA_REMOTE` and `PI_COFFEE_GITEA_TOKEN`. Requires `PI_COFFEE_ALLOW_PUSH=1` and current successful `pi_verify` evidence. Idempotent per branch. |
+| `pi_push` | Pushes the controlled worker branch by default, or an explicit worker/current branch. Requires `PI_COFFEE_ALLOW_PUSH=1`. With no explicit remote it follows `branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote` and a sole remote; several remotes without a configured default fail closed rather than guessing `origin`. |
 
 ## Coordination
 
@@ -53,7 +53,7 @@ operator paths.
 |---|---|
 | `pi_claim` / `pi_release` / `pi_locks` | Claims paths by hand, releases them, or lists what is held. `pi_claim` and `pi_release` accept a `repo` to select another checkout's namespace; workers always use their own repository. |
 | `pi_message` / `pi_inbox` | Sends durable mail to a worker (optionally injecting it into the conversation) and reads it back. Each send returns a read-back receipt (`sha256`, `readBack`) recomputed from persisted state; a mismatch fails the call instead of claiming delivery. |
-| `pi_board_post` / `pi_board_read` | Posts a fact, decision or interface to a shared board and reads it back. Pass `scope_key` to use the board shared by one chat's workers; `latest=true` keeps only the newest entry per key. An unscoped global post requires every protected worker key. Posts return the same persisted-hash read-back receipt. |
+| `pi_board_post` / `pi_board_read` | Posts a fact, decision or interface to a shared board and reads it back. Pass `scope_key` to use the board shared by one chat's workers; `latest=true` keeps only the newest entry per key, and combining `key` with `latest=true` returns only that key's newest entry (empty when absent). An unscoped global post requires every protected worker key. Posts return the same persisted-hash read-back receipt. |
 | `pi_recover_control` | Recovers a lost worker control or scope key from this chat's `scope_key`; keys are never echoed back. Requires the matching scope key and does not expose other scopes or legacy credentials. |
 
 ## Operations
@@ -61,7 +61,7 @@ operator paths.
 | Tool | What it does |
 |---|---|
 | `pi_drain` | `action=start\|status\|cancel`: drains the daemon before a restart. While draining, new spawns and resumes are rejected and existing workers finish. `status` reports `active` so an operator can wait for zero. Draining never stops a worker and is reversible. |
-| `pi_exec` | Runs a non-login shell command in a worker worktree for diagnostics. This is not verification and does not create merge evidence. |
+| `pi_exec` | Runs a non-login shell command in a worker worktree for diagnostics; it never creates evidence. When proof already exists, a read-only command preserves verification and any existing review/integration state and returns `verificationPreserved: true`; review is still checked later when merging or finishing. A persistent worktree, contract, target or evidence change clears proof and returns `verificationPreserved: false`. |
 | `pi_gc` | Reclaims selected stopped work with `session_ids` and matching `control_keys`, including persisted history. Removes clean accepted worktrees and abandoned worktrees with no new commit; dirty, unrecorded or abandoned work with commits remains. Deletes only branches proven merged; an unscoped call requires every protected worker key. Also reclaims what a session beyond recovery still holds (`transcripts_reclaimed`, `credentials_reclaimed`, `history_compacted`). |
 
 ## Worker-side tools
