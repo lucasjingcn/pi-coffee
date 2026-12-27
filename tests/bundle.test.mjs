@@ -27,11 +27,9 @@ const EXPECTED_TOOLS = [
 
 test("the standalone bundle loads without src or node_modules and registers its tools", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-coordinator-bundle-"));
-  const saved = {
-    PI_COORD_URL: process.env.PI_COORD_URL,
-    PI_COORD_SESSION_ID: process.env.PI_COORD_SESSION_ID,
-    PI_COORD_TOKEN: process.env.PI_COORD_TOKEN,
-  };
+  const saved = Object.fromEntries(
+    ["PI_COORD_URL", "PI_COORD_SESSION_ID", "PI_COORD_TOKEN"].map((key) => [key, process.env[key]]),
+  );
   try {
     // Emulate an installed copy: the bundle carries its own dependencies.
     const isolated = join(dir, "pi-coordinator.js");
@@ -78,7 +76,7 @@ test("the standalone bundle loads without src or node_modules and registers its 
 
 test("config defaults to the bundled extension while keeping overrides", async () => {
   const { loadConfig } = await import("../dist/config.js");
-  const saved = process.env.PI_COFFEE_EXTENSION;
+  const saved = Object.fromEntries(["PI_COFFEE_EXTENSION"].map((key) => [key, process.env[key]]));
   delete process.env.PI_COFFEE_EXTENSION;
   try {
     assert.equal(loadConfig({ dataDir: join(tmpdir(), "pi-config-test") }).extensionPath, bundle);
@@ -86,8 +84,10 @@ test("config defaults to the bundled extension while keeping overrides", async (
     assert.equal(loadConfig().extensionPath, "/custom/extension.js");
     assert.equal(loadConfig({ extensionPath: "/override/extension.ts" }).extensionPath, "/override/extension.ts");
   } finally {
-    if (saved === undefined) delete process.env.PI_COFFEE_EXTENSION;
-    else process.env.PI_COFFEE_EXTENSION = saved;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
   }
 });
 
@@ -95,17 +95,19 @@ test("doctor checks the default and the user-specified extension", () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-doctor-extension-"));
   const home = join(dir, "home");
   mkdirSync(home, { recursive: true });
+  mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+  writeFileSync(join(home, ".pi", "agent", "auth.json"), JSON.stringify({ deepseek: { type: "api_key", key: "test" } }));
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (key.startsWith("PI_COFFEE_")) delete env[key];
   delete env.PI_CODING_AGENT_DIR;
   delete env.DSH_HOME;
   delete env.CODEX_HOME;
+  delete env.DEEPSEEK_API_KEY;
   Object.assign(env, {
     HOME: home,
     USERPROFILE: home,
     PI_COFFEE_ENV_FILE: join(dir, "env"),
     PI_COFFEE_DATA_DIR: join(dir, "data"),
-    DEEPSEEK_API_KEY: "fixture-key",
   });
   const run = (extra) => spawnSync(process.execPath, [join(root, "scripts", "doctor.mjs")], {
     cwd: root, env: { ...env, ...extra }, encoding: "utf8",
