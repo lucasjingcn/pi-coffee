@@ -102,6 +102,9 @@ export interface ValidatorSpec {
 
 /** Structured delegation contract the coordinator hands to a worker. */
 export interface DelegationSpec {
+  /** Stable identifiers within one repository and coordination scope. */
+  demand_id?: string;
+  work_item?: string;
   /** One unambiguous sentence: what must be true when done. */
   goal: string;
   /** Worktree-relative paths/files the worker may touch. Everything else is out of scope. */

@@ -10,6 +10,10 @@ export const DAEMON_FEATURES = [
   "acp-runner",
   "pull-requests",
   "merge-queue",
+  "landed-verification",
+  "joint-delivery",
+  "historical-proofs",
+  "worker-pricing",
   "dashboard-actions",
   "dependency-gate",
 ] as const;

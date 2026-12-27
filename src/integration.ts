@@ -171,7 +171,7 @@ interface ResolvedValidator extends ValidatorSpec {
 }
 
 /** Effective chain: explicit spec.validators, else the single acceptance command. */
-function resolveValidators(meta: VerifiableSession): ResolvedValidator[] {
+export function resolveValidators(meta: VerifiableSession): ResolvedValidator[] {
   const specs = meta.spec?.validators ?? [];
   if (specs.length > 0) {
     return specs.map((validator) => ({
@@ -220,6 +220,12 @@ export class IntegrationGate {
     const diffBase = await reviewDiffBase(meta.worktree, meta.baseRef, landed?.target ?? targetSha);
     const changedFiles = await checkChanges(meta, diffBase);
     const validationChanges = await existingValidationChanges(meta.repo, diffBase, workerSha, meta.spec.validation_paths);
+    if (landed) {
+      // Include changes to existing checks on the actual target in the new review.
+      // Keep changedFiles attributed to the worker alone.
+      const extra = await existingValidationChanges(meta.repo, landed.target, landed.sha, meta.spec.validation_paths);
+      for (const path of extra) if (!validationChanges.includes(path)) validationChanges.push(path);
+    }
     const tmpRoot = this.options.tmpDir ?? tmpdir();
     await mkdir(tmpRoot, { recursive: true });
     const temp = await mkdtemp(join(tmpRoot, "pi-coffee-verify-"));
@@ -309,7 +315,9 @@ export class IntegrationGate {
       if (dataDir && meta.id) {
         // One git call: the worktree is clean at this point, so a plain diff against
         // the attribution base captures the reviewed change set as a patch.
-        const diff = await git(meta.worktree, ["diff", diffBase]);
+        const diff = landed
+          ? await git(meta.repo, ["diff", landed.target, landed.sha, "--"])
+          : await git(meta.worktree, ["diff", diffBase]);
         const artifacts: EvidenceArtifact[] = [];
         for (const validator of validators) {
           if (!validator.artifacts.length) continue;
@@ -358,7 +366,7 @@ export class IntegrationGate {
     }
   }
 
-  async assertCurrent(meta: VerifiableSession, branch: string, integrated = false, requireReview = true): Promise<Verification> {
+  async assertCurrent(meta: VerifiableSession, branch: string, integrated = false, requireReview = true, externalBatchBase?: string): Promise<Verification> {
     const proof = meta.verification;
     if (!proof?.passed || proof.epoch !== this.epoch || proof.targetBranch !== branch) {
       throw new Error("current successful pi_verify evidence is required");
@@ -396,12 +404,16 @@ export class IntegrationGate {
       }
     } else if (proof.landedSha) {
       await git(meta.repo, ["merge-base", "--is-ancestor", proof.landedSha, currentTarget]);
+    } else if (externalBatchBase !== undefined) {
+      // Read-only reconciliation of members after the checked-out target advanced.
+      if (proof.targetSha !== externalBatchBase) throw new Error("member target differs from batch base");
+      await git(meta.repo, ["merge-base", "--is-ancestor", externalBatchBase, currentTarget]);
     } else if (currentTarget !== proof.targetSha) {
       throw new Error("target changed since verification; run pi_verify again");
     }
     if (integrated && (meta.integration?.workerSha !== proof.workerSha
       || meta.integration.candidateTree !== proof.candidateTree)) throw new Error("integration does not match verification");
-    if (requireReview && ((meta.spec?.requirements?.length ?? 0) > 0 || proof.existingValidationChanges.length > 0)) {
+    if (requireReview && (proof.landedSha || (meta.spec?.requirements?.length ?? 0) > 0 || proof.existingValidationChanges.length > 0)) {
       if (!meta.candidateReview || meta.candidateReview.verificationId !== proof.id) {
         throw new Error("current pi_review evidence is required for requirements and existing validation changes");
       }

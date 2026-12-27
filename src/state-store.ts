@@ -5,6 +5,7 @@ import { validateCostRecord, type OrchestratorCostRecord } from "./cost-evidence
 import { WORKSTREAM_PURPOSES, type DelegationSpec } from "./types.js";
 import { validateReviewSpec, validateCandidateReview, type CandidateReviewInput } from "./candidate-review.js";
 import { validateHistoryProof, type HistoryProof } from "./history-proof.js";
+import { restoreBatches, type Batch } from "./batch.js";
 import { logLine } from "./log.js";
 
 /** Validated, in-memory view of the persisted coordinator state. */
@@ -16,6 +17,7 @@ interface StateSnapshot {
   board: BoardEntry[];
   history: SessionMeta[];
   orchestratorCosts: OrchestratorCostRecord[];
+  batches: Batch[];
 }
 
 interface LoadResult {
@@ -26,7 +28,7 @@ interface LoadResult {
 
 const MESSAGE_KINDS = new Set<MessageKind>(["note", "question", "answer", "broadcast"]);
 const STATUSES = new Set<SessionStatus>(["starting", "idle", "working", "error", "stopping", "stopped"]);
-const OUTCOMES = new Set<Outcome>(["success_first", "success_second", "taken_over", "abandoned"]);
+const OUTCOMES = new Set<Outcome>(["success_first", "success_second", "taken_over", "abandoned", "handed_off"]);
 
 type ReadResult = { kind: "ok"; raw: string } | { kind: "missing" } | { kind: "error"; error: unknown };
 type ValidateResult = { ok: true; state: StateSnapshot } | { ok: false; reason: string };
@@ -45,7 +47,7 @@ function safeReason(error: unknown): string {
 }
 
 function emptyState(): StateSnapshot {
-  return { schemaVersion: 2, counter: 0, mailbox: [], board: [], history: [], orchestratorCosts: [] };
+  return { schemaVersion: 2, counter: 0, mailbox: [], board: [], history: [], orchestratorCosts: [], batches: [] };
 }
 
 /**
@@ -111,7 +113,9 @@ export function validateSnapshot(raw: unknown, file: string): StateSnapshot {
     counter = Math.max(counter, n);
   });
 
-  return { schemaVersion, counter, mailbox, board, history, orchestratorCosts };
+  let batches:Batch[];
+  try { batches=restoreBatches(raw.batches,history); } catch { fail(file, "invalid batches or contribution records"); }
+  return { schemaVersion, counter, mailbox, board, history, orchestratorCosts, batches };
 }
 
 function optionalArray<T>(
@@ -330,6 +334,8 @@ function validateHistoryEntry(entry: unknown, index: number, file: string): Sess
     catch (error) { fail(file, `${at}.spec: ${error instanceof Error ? error.message : String(error)}`); }
   }
 
+  if (isRecord(entry.spec) && entry.spec.demand_id !== undefined && (!nonempty(entry.demandRepo)
+    || !entry.controlKeyHash || !entry.scopeKeyHash)) fail(file, at + ".demand lacks repository or scope");
   if (entry.acceptance !== undefined) {
     if (!isRecord(entry.acceptance) || !Array.isArray(entry.acceptance.files)
       || !entry.acceptance.files.every((p) => typeof p === "string")

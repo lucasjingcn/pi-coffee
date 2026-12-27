@@ -11,6 +11,9 @@ import { LockManager, type ClaimResult, type LockMode, type Lock } from "./locks
 import { resolveRepoIdentity } from "./lock-repo.js";
 import { captureWorkerProcess, stopOwnedWorker, type WorkerProcessIdentity } from "./worker-process.js";
 import { ControlVault } from "./control-vault.js";
+import { assertGroup, batchRef, checkedBatch, checkLanding, checkMembers, demandKey, freezeBatch,
+  parseBatch, verifyBatch, type Batch } from "./batch.js";
+import { demandReport } from "./demand.js";
 import { StateStore } from "./state-store.js";
 import { acceptanceHashes, checkChanges, IntegrationGate, normalizedScope, reviewDiffBase, type Verification, type IntegrationRecord } from "./integration.js";
 import { captureProof, proofState, type HistoryProof } from "./history-proof.js";
@@ -30,6 +33,7 @@ import { checkedPr, observeLanding, type TrackedPr } from "./remote-delivery.js"
 import { GhClient, createGhRunner } from "./gh.js";
 import type { WorkerTransport } from "./runner.js";
 import {
+  git,
   commitAll,
   createWorktree,
   currentBranch,
@@ -103,7 +107,7 @@ function isGuardBlock(message: any): boolean {
 
 export type SessionStatus = "starting" | "idle" | "working" | "error" | "stopping" | "stopped";
 
-export type Outcome = "success_first" | "success_second" | "taken_over" | "abandoned";
+export type Outcome = "handed_off" | "success_first" | "success_second" | "taken_over" | "abandoned";
 
 export const HANDOFF_KINDS = ["provider_wait", "provider_timeout", "provider_error", "worker_exited", "shutdown_failed", "recovery_failed", "awaiting_acceptance", "owner_timeout"] as const;
 interface WorkerHandoff {
@@ -146,6 +150,7 @@ export interface SessionMeta {
   statsAt?: number;
   /** Number of instructions Codex has sent to this session (initial + corrections). */
   instructionsSent?: number;
+  demandRepo?: string;
   outcome?: Outcome;
   outcomeNote?: string;
   /**
@@ -300,6 +305,7 @@ export class Coordinator {
   private integrationGate: IntegrationGate;
   private busyRepos = new Set<string>();
   private dispatchingRepos = new Map<string, number>();
+  private batches: Batch[] = [];
   private orchestratorCosts: OrchestratorCostRecord[] = [];
   /**
    * Ids the persisted state recorded as active (starting/idle/working) when the
@@ -496,7 +502,9 @@ export class Coordinator {
   private async cleanMeta(meta: SessionMeta): Promise<boolean> {
     if (this.isLive(meta.id)) return false;
     if (meta.handoff && meta.handoff.kind !== "awaiting_acceptance") return false;
-    const isFinished = meta.outcome !== undefined && FINISHED_OUTCOMES.has(meta.outcome);
+    const isFinished = meta.outcome !== undefined && (FINISHED_OUTCOMES.has(meta.outcome) ||
+      (meta.outcome==="handed_off" && this.batches.some(b=>b.receipt &&
+        b.members.some(m=>m.session_id===meta.id && m.adoption==="full" && m.workerSha===meta.verification?.workerSha))));
     if ((!isFinished && !(await this.emptyAbandoned(meta))) || meta.status !== "stopped"
       || !meta.worktree || !existsSync(meta.worktree)) return false;
     if (!(await isWorktreeClean(meta.worktree))) return false;
@@ -588,6 +596,7 @@ export class Coordinator {
     for (const meta of this.history) {
       if (meta.status !== "stopped") continue;
       if (meta.outcome !== undefined && FINISHED_OUTCOMES.has(meta.outcome)) continue;
+      if (this.batches.some(b=>!b.cancelledAt && !b.receipt && b.members.some(m=>m.session_id===meta.id))) continue;
       if (now - (meta.lastActivity ?? 0) < finalTtlMs) continue;
       await this.cleanUnfinishedWorktree(meta).catch(() => {});
     }
@@ -1001,7 +1010,7 @@ export class Coordinator {
     // it. When the bundle is the one this session's current verification cites,
     // compare its recorded manifest hash too.
     const meta = this.snapshot(sessionId);
-    const recorded = meta.verification?.evidence;
+    const recorded = this.batches.find(b=>b.verification?.evidence.dir===chosen.dir)?.verification?.evidence ?? meta.verification?.evidence;
     let manifestMatches: boolean | undefined;
     if (recorded && recorded.dir === chosen.dir) {
       try {
@@ -1119,6 +1128,7 @@ export class Coordinator {
     const { state } = await this.store.load();
     this.counter = state.counter;
     this.orchestratorCosts = state.orchestratorCosts;
+    this.batches = state.batches;
     this.locks = new LockManager();
     this.mailbox.import(state.mailbox);
     this.board.import(state.board);
@@ -1187,6 +1197,7 @@ export class Coordinator {
       // Include live snapshots so a crash/restart can report in-flight work as
       // stopped history while preserving completed outcomes and tests-ownership metadata.
       history: this.mergedHistory(),
+      batches:this.batches,
       orchestratorCosts: this.orchestratorCosts,
     };
     await this.store.write(data);
@@ -1440,6 +1451,7 @@ export class Coordinator {
 
   async spawn(opts: SpawnOptions = {}): Promise<SessionMeta> {
     validateReviewSpec(opts.spec);
+    if (opts.spec?.demand_id && (!opts.controlKeyHash || !opts.scopeKeyHash)) throw new Error("demand requires controlled workers sharing a scope");
     if (opts.spec?.validators?.length && opts.acceptanceCommand?.trim()) {
       throw new Error("pass spec.validators or acceptance_command, not both");
     }
@@ -1528,6 +1540,10 @@ export class Coordinator {
     // creating anything, so two workstreams with overlapping files are rejected
     // at dispatch instead of mid-flight.
     this.assertRepoAvailable(repoIdentity);
+    if (opts.spec?.demand_id && this.batches.some(b => !b.cancelledAt &&
+      demandKey(this.snapshot(b.members[0].session_id)) === JSON.stringify([repoIdentity, opts.scopeKeyHash, opts.spec!.demand_id]))) {
+      throw new Error("demand already handed off; cancel the pending batch or use a new demand");
+    }
     const scope = normalizedScope(opts.spec?.scope ?? []);
     if (scope.length) {
       const pre = this.locks.claim(id, scope, "rw", repoIdentity);
@@ -1585,6 +1601,7 @@ export class Coordinator {
         files: acceptancePaths, command: opts.acceptanceCommand,
         hashes: originalAcceptanceHashes,
       } : undefined,
+      demandRepo: opts.spec?.demand_id ? repoIdentity : undefined,
       spec: opts.spec ? structuredClone(opts.spec) : undefined,
       ...(this.sandbox ? { sandbox: this.sandbox.record() } : {}),
       runner: { kind: runnerKind, ...(runnerKind === "acp" ? { command: acpCommand } : {}) },
@@ -1756,6 +1773,7 @@ export class Coordinator {
    */
   async resume(id: string, opts: ResumeOptions = {}): Promise<SessionMeta> {
     this.assertNotDraining("resume");
+    this.assertOutsideBatch(id);
     const resumeEntry = this.runtimes.get(id)?.meta ?? this.history.find((entry) => entry.id === id);
     if (resumeEntry?.runner?.kind === "acp") {
       throw new Error("ACP worker sessions cannot be resumed; spawn a new session");
@@ -2382,6 +2400,10 @@ export class Coordinator {
 
   private dependencySatisfied(meta: SessionMeta): { satisfied: boolean; failed: boolean; label: string } {
     const label = `${meta.id} (${meta.outcome ?? meta.status})`;
+    if (meta.outcome==="handed_off") {
+      const full=this.batches.some(b=>b.receipt && b.members.some(m=>m.session_id===meta.id && m.adoption==="full"));
+      return { satisfied:full,failed:!full,label:full ? label : label+" (not fully adopted)" };
+    }
     const facts = proofState(meta);
     if (facts.status === "unknown") return { satisfied: false, failed: true,
       label: label + " (historical proof unavailable; verify a fresh candidate before depending on it)" };
@@ -2423,8 +2445,14 @@ export class Coordinator {
     }
   }
 
+  private assertOutsideBatch(id: string): void {
+    if (this.batches.some(b => !b.cancelledAt && !b.receipt && b.members.some(m => m.session_id === id)))
+      throw new Error("worker has a pending batch handoff; cancel it before modifying the worker");
+  }
+
   private assertUnfinished(rt: Runtime): void {
     if (rt.meta.outcome !== undefined) throw new Error(`session ${rt.meta.id} is finished`);
+    this.assertOutsideBatch(rt.meta.id);
     if (rt.meta.status === "stopping") throw new Error("session is stopping; worker is not writable");
     if (rt.meta.handoff?.kind === "shutdown_failed") throw new Error("worker shutdown is unconfirmed; resolve shutdown before further mutations");
   }
@@ -2582,10 +2610,10 @@ export class Coordinator {
       const proof = await this.integrationGate.assertCurrent(rt.meta, rt.meta.verification.targetBranch, false, false);
       validateCandidateReview(rt.meta.spec, proof.existingValidationChanges, input);
       const record = { ...structuredClone(input), verificationId, reviewedAt: Date.now() };
-      rt.meta.candidateReview = record;
-      this.scheduleSave();
       await this.auditStrict("orchestrator", "review", id, { verificationId,
         requirements: input.requirements.length, testChanges: input.test_changes.length });
+      rt.meta.candidateReview = record;
+      this.scheduleSave();
       return structuredClone(record);
     });
   }
@@ -2604,7 +2632,7 @@ export class Coordinator {
     rt.meta.candidateReview = undefined;
   }
 
-  private async withRepoGuard<T>(rt: Runtime, fn: () => Promise<T>): Promise<T> {
+  private async withRepoGuard<T>(rt: Pick<Runtime,"repoIdentity">, fn: () => Promise<T>): Promise<T> {
     this.assertRepoAvailable(rt.repoIdentity);
     if (this.dispatchingRepos.has(rt.repoIdentity)) throw new Error("repository has a dispatch in flight; retry after it settles");
     this.busyRepos.add(rt.repoIdentity);
@@ -2649,6 +2677,180 @@ export class Coordinator {
       if (proof.passed) this.verificationCount += 1;
       this.scheduleSave();
       return proof;
+    });
+  }
+
+  /** A handoff freezes candidates. Only an exact joint receipt closes their workstreams. */
+  async batch(value: unknown) {
+    const input = parseBatch(value);
+    const { action } = input;
+    const existing = this.batches.find((b) => b.id === input.batch_id);
+    if (action === "handoff" && input.batch_id) throw new Error("handoff must create a new batch");
+    const ids = (existing?.members ?? input.members ?? []).map((m) => m.session_id);
+    if (!ids.length || (action !== "handoff" && !existing))
+      throw new Error("unknown batch or missing handoff members");
+    for (const id of ids) this.assertControl(id, input.control_keys[id]);
+    const snapshots = ids.map((id) => this.snapshot(id));
+    assertGroup(snapshots);
+    const first = snapshots[0];
+    const repo = first.repo;
+    const view = (b: Batch) =>
+      structuredClone({
+        ...b,
+        demand_id: first.spec!.demand_id,
+        candidate_ref: b.verification?.passed && !b.cancelledAt && !b.receipt ? batchRef(b) : undefined,
+      });
+    if (existing && action === "status") return view(existing);
+    if (existing?.receipt) {
+      const r = existing.receipt;
+      if (
+        input.verification_id !== r.verificationId ||
+        (action === "merge"
+          ? r.via !== "local"
+          : action !== "confirm" || input.merged_sha !== r.mergedSha || input.pr_number !== r.pr)
+      )
+        throw new Error("conflicting action on delivered batch");
+      await this.flush();
+      return view(existing);
+    }
+    if (existing?.cancelledAt) throw new Error("batch already cancelled");
+    return this.withRepoGuard({ repoIdentity: first.demandRepo! }, async () => {
+      const audit = (b: Batch, phase: string, extra: Record<string, unknown> = {}) =>
+        this.auditStrict("orchestrator", "batch_" + action, b.id, { phase, ids, ...extra });
+      const release = async (b: Batch) => {
+        if (b.verification?.passed)
+          await git(repo, ["update-ref", "-d", batchRef(b), b.verification.commit]).catch(() =>
+            logLine("batch", "retained changed or unavailable candidate ref for " + b.id),
+          );
+      };
+      if (existing && action === "cancel") {
+        await audit(existing, "cancelled");
+        existing.cancelledAt = Date.now();
+        await this.flush();
+        await release(existing);
+        return view(existing);
+      }
+      if (resolveRepoIdentity(repo) !== first.demandRepo) throw new Error("batch repository identity changed");
+      const runtimes = ids.map((id) => this.get(id));
+      const metas = runtimes.map((rt) => rt.meta);
+      for (const rt of runtimes) {
+        this.assertSandboxMatches(rt.meta);
+        if (rt.repoIdentity !== first.demandRepo || rt.meta.handoff?.kind === "shutdown_failed" || rt.stopping)
+          throw new Error("unsettled batch member");
+        if (rt.meta.status !== "stopped") {
+          await rt.client.refreshStreaming();
+          if (rt.client.isStreaming) throw new Error("settle all batch workers");
+        }
+      }
+      const key = demandKey(first);
+      if (
+        this.mergedHistory().some(
+          (s) =>
+            demandKey(s) === key &&
+            s.spec?.purpose === "implementation" &&
+            !ids.includes(s.id) &&
+            s.outcome !== "abandoned",
+        )
+      )
+        throw new Error("include all implementation members of the demand");
+      const gate = this.integrationGate;
+      if (!existing) {
+        if (this.batches.some((b) => !b.cancelledAt && demandKey(this.snapshot(b.members[0].session_id)) === key))
+          throw new Error("demand already has a batch");
+        const b = await freezeBatch(input, metas, await currentBranch(repo));
+        await checkMembers(b, metas, gate);
+        await audit(b, "frozen", { target: b.targetSha });
+        this.batches.push(b);
+        await this.flush();
+        return view(b);
+      }
+      const b = existing;
+      await checkMembers(b, metas, gate, action === "confirm");
+      if (action === "verify") {
+        if (b.verification?.passed) throw new Error("batch verified; review its exact id or cancel");
+        await audit(b, "starting");
+        const v = await verifyBatch(
+          b,
+          metas,
+          gate,
+          (cwd, command, timeout, env) =>
+            this.sandbox
+              ? this.sandbox.run(cwd, command, timeout ?? 600000, env, repo)
+              : runCommand(command, cwd, timeout ?? 600000, false, env),
+          600000,
+        );
+        await audit(b, "result", { id: v.id, passed: v.passed, tree: v.tree, manifest: v.evidence.manifestSha256 });
+        if (v.passed) await git(repo, ["update-ref", batchRef(b), v.commit, "0".repeat(v.commit.length)]);
+        b.verification = v;
+        await this.flush();
+        return view(b);
+      }
+      const v = await checkedBatch(b, repo, this.config.dataDir, gate, input.verification_id);
+      if (action === "review") {
+        if (!input.review) throw new Error("joint review required");
+        validateCandidateReview({ requirements: v.requirements }, v.existingValidationChanges, input.review);
+        await audit(b, "approved", { verificationId: v.id });
+        b.review = { ...input.review, verificationId: v.id, reviewedAt: Date.now() };
+        await this.flush();
+        return view(b);
+      }
+      if (!b.review || b.review.verificationId !== v.id) throw new Error("joint review required before delivery");
+      validateCandidateReview({ requirements: v.requirements }, v.existingValidationChanges, b.review);
+      let sha = input.merged_sha,
+        checks: string[] | undefined;
+      if (action === "confirm") {
+        if (!sha) throw new Error("external confirmation requires merged_sha");
+        if (b.observed?.pr && (b.observed.pr !== input.pr_number || b.observed.sha !== sha))
+          throw new Error("retry with the observed PR and landing");
+        if (input.pr_number) {
+          const pr = await this.gh.viewPr(repo, input.pr_number);
+          if (
+            pr.number !== input.pr_number ||
+            pr.url !== (await this.gh.repoUrl(repo)) + "/pull/" + pr.number ||
+            pr.state !== "MERGED" ||
+            pr.mergeCommit !== sha ||
+            pr.baseRefName !== b.targetBranch ||
+            pr.isCrossRepository !== false ||
+            pr.headRefOid !== v.commit
+          )
+            throw new Error("batch PR identity or landing mismatch");
+        }
+        b.observed = { sha, at: Date.now(), status: "pending_verification", pr: input.pr_number };
+        await this.flush();
+        if (input.pr_number) checks = await this.gh.checkRequired(repo, input.pr_number);
+        await checkLanding(b, repo, sha);
+      } else if (action !== "merge" || b.observed) throw new Error("use confirm to reconcile the observed landing");
+      await audit(b, "starting", { verificationId: v.id, sha, tree: v.tree });
+      for (const rt of runtimes)
+        if (rt.meta.status !== "stopped") await this.stop(rt.meta.id, { preserveWorktree: true });
+      await checkMembers(b, metas, gate, action === "confirm");
+      await checkedBatch(b, repo, this.config.dataDir, gate, v.id);
+      if (!sha) {
+        // A fast-forward of the exact tested commit cannot synthesize another merge tree.
+        await git(repo, ["-c", "core.hooksPath=/dev/null", "merge", "--ff-only", v.commit]);
+        sha = v.commit;
+      }
+      await checkLanding(b, repo, sha);
+      await audit(b, "delivered", { verificationId: v.id, sha, tree: v.tree });
+      b.receipt = {
+        mergedSha: sha,
+        tree: v.tree,
+        verificationId: v.id,
+        at: Date.now(),
+        via: action === "merge" ? "local" : input.pr_number ? "github" : "external",
+        ...(input.pr_number ? { pr: input.pr_number, checks } : {}),
+      };
+      delete b.observed;
+      for (const meta of metas) {
+        meta.outcome = "handed_off";
+        meta.outcomeNote = "Joint delivery " + b.id;
+        this.archive(meta);
+      }
+      await this.flush();
+      await release(b);
+      for (const meta of metas) await this.emitFinishEvent(meta, "handed_off");
+      this.notifyWaiters();
+      return view(b);
     });
   }
 
@@ -2730,7 +2932,7 @@ export class Coordinator {
     const lines = [
       "<!-- pi-coffee:begin -->",
       "## pi-coffee verification evidence",
-      `- Session: ${rt.meta.id} (${rt.meta.spec?.goal ?? rt.meta.name})`,
+      `- Session: ${rt.meta.id} (${(rt.meta.spec?.goal ?? rt.meta.name).replace(/[\r\n]+/g, " ")})`,
       `- Verification: ${proof.id}`,
       `- Worker: ${proof.workerSha}`,
       `- Target: ${proof.targetBranch} @ ${proof.targetSha}`,
@@ -3163,12 +3365,14 @@ export class Coordinator {
     note?: string,
     stopOpts: { removeWorktree?: boolean; deleteBranch?: boolean; preserveWorktree?: boolean } = {},
   ): Promise<void> {
+    if (outcome === "handed_off") throw new Error("only a verified batch receipt can close handoffs");
     if (outcome === "taken_over" && !note?.trim()) {
       throw new Error("taken_over requires a nonempty note explaining the takeover reason");
     }
     if (note !== undefined) note = this.scrubSecrets(note, "outcome note");
     const rt = this.runtimes.get(id);
     if (!rt) {
+      this.assertOutsideBatch(id);
       const historic = this.history.find((entry) => entry.id === id);
       if (!historic) throw new Error(`unknown session: ${id}`);
       if (historic.shutdownUnconfirmed) throw new Error("orphan worker shutdown unconfirmed; stop it before recording outcomes");
@@ -3219,8 +3423,8 @@ export class Coordinator {
         // actually merged. Fill it from GitHub (read-only) so a verified session
         // can be finished once its queued PR landed; still fails closed when the
         // PR is missing, open, or not merged.
-        if (proof.codeChanged) await this.reconcileMergeQueueIntegration(rt);
-        await this.integrationGate.assertCurrent(rt.meta, proof.targetBranch, proof.codeChanged);
+        if (proof.codeChanged || rt.meta.pr) await this.reconcileMergeQueueIntegration(rt);
+        await this.integrationGate.assertCurrent(rt.meta, proof.targetBranch, proof.codeChanged || !!rt.meta.pr);
       }
       rt.meta.outcome = outcome;
       if (note !== undefined) rt.meta.outcomeNote = note;
@@ -3308,6 +3512,7 @@ export class Coordinator {
     const all = [...byId.values()];
 
     const counts: Record<Outcome | "unrecorded", number> = {
+      handed_off: 0,
       success_first: 0,
       success_second: 0,
       taken_over: 0,
@@ -3347,6 +3552,7 @@ export class Coordinator {
         status: session.status,
         outcome: session.outcome ?? "unrecorded",
         purpose,
+        demand_id:session.spec?.demand_id, work_item:session.spec?.work_item,
         instructions_sent: session.instructionsSent ?? 0,
         note: session.outcomeNote,
         tests_owned_by_codex: session.testsOwnedByCodex ?? null,
@@ -3364,6 +3570,7 @@ export class Coordinator {
     const percentages = Object.fromEntries(Object.entries(counts).map(([key, value]) => [key, pct(value)]));
 
     return {
+      ...demandReport(this.mergedHistory(), all, this.batches, this.orchestratorCosts),
       total_tasks: total,
       active_tasks: activeTasks,
       archived_tasks: history.length,
@@ -3384,21 +3591,34 @@ export class Coordinator {
   /** A sourced final correction is a replacement, never an extra orchestrator charge. */
   async priceWorker(value: unknown) {
     const record = validateCostRecord(value);
-    if (record.session_ids.length !== 1 || record.currency !== "USD") throw new Error("worker pricing needs one session and USD");
+    if (record.session_ids.length !== 1 || record.currency !== "USD")
+      throw new Error("worker pricing needs one session and USD");
     const id = record.session_ids[0];
     const session = this.snapshot(id);
     if (!session.outcome || session.status !== "stopped") throw new Error("price only a finished stopped worker");
-    if (record.amount === 0 && record.source === "estimate") throw new Error("a zero price needs a manual or provider reference");
+    if (record.amount === 0 && record.source === "estimate")
+      throw new Error("a zero price needs a manual or provider reference");
     const ref = this.scrubSecrets(record.reference, "worker price reference");
     const recordId = this.scrubSecrets(record.id, "worker price id");
     const apply = { cost: record.amount, costSource: record.source, costReference: ref, costRecordId: recordId };
-    const existing = this.knownSessions().find(m => m.costRecordId === recordId);
-    if (existing && (existing.id !== id || existing.cost !== record.amount || existing.costSource !== record.source
-      || existing.costReference !== ref)) throw new Error("worker price record conflicts with prior evidence");
-    if (session.costRecordId && session.costRecordId !== recordId) throw new Error("worker already has a final price");
+    const existing = this.knownSessions().find((m) => m.costRecordId === recordId);
+    if (
+      existing &&
+      (existing.id !== id ||
+        existing.cost !== record.amount ||
+        existing.costSource !== record.source ||
+        existing.costReference !== ref)
+    )
+      throw new Error("worker price record conflicts with prior evidence");
+    if (session.costRecordId && session.costRecordId !== recordId)
+      throw new Error("worker already has a final price");
     if (!existing) {
-      await this.auditStrict("orchestrator", "worker_price", id, { recordId, amount: record.amount, source: record.source });
-      if (this.knownSessions().some(m => m.costRecordId === recordId || (m.id === id && m.costRecordId))) {
+      await this.auditStrict("orchestrator", "worker_price", id, {
+        recordId,
+        amount: record.amount,
+        source: record.source,
+      });
+      if (this.knownSessions().some((m) => m.costRecordId === recordId || (m.id === id && m.costRecordId))) {
         throw new Error("concurrent pricing update; retry");
       }
       for (const meta of this.knownSessions()) if (meta.id === id) Object.assign(meta, apply);
@@ -3444,6 +3664,7 @@ function renderSpec(spec?: DelegationSpec): string {
     `Goal: ${spec.goal}`,
     `Scope (ONLY touch these paths): ${spec.scope.join(", ")}`,
   ];
+  if (spec.demand_id) lines.push("Demand " + spec.demand_id + " / work item " + spec.work_item);
   if (spec.non_goals?.length) lines.push(`Out of scope / do NOT touch: ${spec.non_goals.join(", ")}`);
   if (spec.contracts?.length) lines.push(`Contracts to honor: ${spec.contracts.join("; ")}`);
   if (spec.constraints?.length) lines.push(`Constraints: ${spec.constraints.join("; ")}`);

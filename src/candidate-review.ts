@@ -14,7 +14,14 @@ export interface CandidateReview extends CandidateReviewInput {
 }
 
 /** Validate direct callers as well as MCP input and restored state. No semantic approval is inferred. */
-export function validateReviewSpec(spec?: Pick<DelegationSpec, "requirements" | "validation_paths" | "validators" | "isolation" | "runner">): void {
+export function validateReviewSpec(spec?: Pick<DelegationSpec, "requirements" | "validation_paths" | "validators" | "isolation" | "runner" | "demand_id" | "work_item">): void {
+  if (spec?.demand_id !== undefined || spec?.work_item !== undefined) {
+    for (const id of [spec.demand_id, spec.work_item]) {
+      if (typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(id)) {
+        throw new Error("demand_id and work_item must be supplied together as 1-96 character identifiers");
+      }
+    }
+  }
   if (spec?.requirements !== undefined) {
     if (!Array.isArray(spec.requirements)) throw new Error("requirements must be an array");
     const ids = new Set<string>();
