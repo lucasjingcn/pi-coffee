@@ -16,7 +16,8 @@
     "pi-coffee": "scripts/cli.mjs"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-extension.mjs",
+    "build:extension": "node scripts/build-extension.mjs",
     "prepack": "npm run build",
     "dev": "tsx src/index.ts",
     "start": "node scripts/start.mjs",
@@ -45,6 +46,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "^26.6.6",
+    "esbuild": "0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   },

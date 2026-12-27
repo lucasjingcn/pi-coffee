@@ -126,6 +126,22 @@ try {
 }
 check("data directory writable", dataOk, dataDetail);
 
+// --- coordinator extension ---
+// Workers load this file with --extension. The default is the standalone bundle
+// built into dist/; PI_COFFEE_EXTENSION can point at a custom or source extension.
+const defaultExtension = join(repoRoot, "dist", "pi-coordinator.js");
+const configuredExtension = process.env.PI_COFFEE_EXTENSION;
+const extensionPath = configuredExtension || defaultExtension;
+const extensionOk = existsSync(extensionPath);
+check(
+  "coordinator extension",
+  extensionOk,
+  `${extensionPath}${configuredExtension ? " (from PI_COFFEE_EXTENSION)" : " (default)"}`,
+  configuredExtension
+    ? `PI_COFFEE_EXTENSION points to a missing file; fix it or unset it to use ${defaultExtension}`
+    : "run `npm run build` to create dist/pi-coordinator.js, or reinstall the package",
+);
+
 // --- report ---
 const width = Math.max(...checks.map((c) => c.name.length));
 for (const c of checks) {
