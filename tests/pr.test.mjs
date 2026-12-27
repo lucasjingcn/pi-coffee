@@ -13,6 +13,8 @@ const fs = require("fs");
 const args = process.argv.slice(2);
 if (process.env.FAKE_GH_LOG) fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + "\\n");
 if (process.env.FAKE_GH_FAIL === "1") { console.error("gh auth failed"); process.exit(1); }
+if (args[0] === "repo") { console.log(JSON.stringify({url:"https://example.test"})); process.exit(0); }
+if (args[1] === "checks") { console.log(JSON.stringify([{name:"test", bucket:process.env.FAKE_BUCKET || "pass"}])); process.exit(0); }
 if (args[0] === "pr" && args[1] === "list") {
   const state = process.env.FAKE_GH_STATE;
   if (state && fs.existsSync(state)) console.log(JSON.stringify([JSON.parse(fs.readFileSync(state, "utf8"))]));
@@ -20,7 +22,7 @@ if (args[0] === "pr" && args[1] === "list") {
   process.exit(0);
 }
 if (args[0] === "pr" && args[1] === "create") {
-  const pr = { number: 7, url: "https://example.test/pull/7", state: "OPEN", headRefOid: process.env.FAKE_GH_HEAD ?? "" };
+  const pr = { number: 7, url: "https://example.test/pull/7", state: "OPEN", baseRefName:"main",headRefName:"pi/test",isCrossRepository:false, body:args[args.indexOf("--body")+1], headRefOid: require("node:child_process").execFileSync("git",["rev-parse","pi/test"],{encoding:"utf8"}).trim() };
   const labelIndex = args.indexOf("--label");
   if (labelIndex >= 0 && process.env.FAKE_GH_LABEL_FAIL_AFTER === "1") {
     // Real gh creates the pull request first and applies the label afterwards, so
@@ -41,7 +43,10 @@ if (args[0] === "pr" && args[1] === "view") {
   console.log(JSON.stringify(pr));
   process.exit(0);
 }
-if (args[0] === "pr" && args[1] === "edit") process.exit(0);
+if (args[0] === "pr" && args[1] === "edit" && args.includes("--body")) {
+  const file = process.env.FAKE_GH_STATE;
+  fs.writeFileSync(file,JSON.stringify({...JSON.parse(fs.readFileSync(file)),body:args[args.indexOf("--body")+1]}));
+}
 if (args[0] === "pr" && args[1] === "merge") process.exit(0);
 process.exit(0);
 `;
@@ -95,6 +100,7 @@ async function fixture(fn, overrides = {}) {
   try {
     await fn({ c, meta, repo, bare, log, root, config });
   } finally {
+    delete process.env.FAKE_BUCKET;
     delete process.env.FAKE_GH_LOG;
     delete process.env.FAKE_GH_STATE;
     delete process.env.FAKE_GH_FAIL;
@@ -203,4 +209,100 @@ test("a missing PR label is retried without the label", () =>
     assert.equal(creates.length, 2);
     assert.ok(creates[0].includes("--label"));
     assert.ok(!creates[1].includes("--label"));
+  }));
+
+const git = (repo, ...args) => execFileSync("git", ["-C", repo, ...args], {encoding:"utf8", stdio:"pipe"}).trim();
+const prData = async () => JSON.parse(await readFile(process.env.FAKE_GH_STATE, "utf8"));
+const setPr = async fields => writeFile(process.env.FAKE_GH_STATE, JSON.stringify({ ...await prData(), ...fields }));
+async function land({ c, repo }, mode = "merge", drift = false) {
+  const proof = await c.verify("s1");
+  await c.createPr("s1");
+  await c.mergeViaQueue("s1");
+  if (drift) {
+    await writeFile(join(repo, "extra.txt"), "someone else's change");
+    git(repo, "add", "extra.txt");
+    git(repo, "commit", "-qm", "earlier PR");
+  }
+  if (mode === "merge") git(repo, "merge", "--no-ff", "pi/test", "-m", "merged");
+  if (mode === "squash") {
+    git(repo, "merge", "--squash", "pi/test");
+    git(repo, "commit", "-qm", "squashed");
+  }
+  if (mode === "rebase") git(repo, "cherry-pick", "pi/test");
+  const oid = git(repo, "rev-parse", "HEAD");
+  await setPr({ state: "MERGED", mergeCommit: { oid } });
+  return { proof, oid };
+}
+
+for (const mode of ["merge", "squash", "rebase"]) test("landed tree survives later target advance: " + mode, () =>
+  fixture(async (f) => {
+    const { c, repo, meta, log } = f;
+    const { oid, proof } = await land(f, mode);
+    git(repo, "commit", "--allow-empty", "-m", "later");
+    assert.ok((await calls(log)).some(a => a.includes("--match-head-commit") && a.includes(proof.workerSha)));
+    await c.setOutcome("s1", "success_first");
+    assert.equal(meta.integration.mergedSha, oid);
+    assert.equal(meta.integration.candidateTree, git(repo, "rev-parse", oid+"^{tree}"));
+    assert.equal(meta.pr.receipt.status, "verified");
+  }));
+
+test("a different landed tree needs a real rerun, fresh review, and cannot authorize another merge", () =>
+  fixture(async f => {
+    const { c, repo, meta } = f;
+    meta.spec.requirements = [{id:"r1",text:"change item"}];
+    const input = {requirements:[{id:"r1",met:true,evidence:"checked value"}],test_changes:[]};
+    const v = await c.verify("s1");
+    await c.review("s1",v.id,input);
+    await c.createPr("s1");
+    await c.mergeViaQueue("s1");
+    await writeFile(join(repo,"other"),"other feature");
+    git(repo,"add","other");
+    git(repo,"commit","-qm","earlier PR");
+    git(repo,"merge","--no-ff","pi/test","-m","landed");
+    const oid = git(repo,"rev-parse","HEAD");
+    await setPr({state:"MERGED",mergeCommit:{oid}});
+    await assert.rejects(c.setOutcome("s1","success_first"), /merged tree differs/);
+    assert.equal(meta.integration,undefined);
+    assert.equal(meta.pr.receipt.status,"pending_verification");
+    const proof = await c.verify("s1","main",30000,true);
+    assert.ok(proof.codeChanged && proof.passed);
+    assert.notEqual(v.candidateTree,proof.candidateTree);
+    assert.equal(proof.candidateTree,git(repo,"rev-parse",oid+"^{tree}"));
+    await assert.rejects(c.setOutcome("s1","success_first"), /pi_review/);
+    await c.review("s1",proof.id,input);
+    await assert.rejects(c.merge("s1"), /landed proof/);
+    await c.setOutcome("s1","success_second");
+    assert.equal(meta.integration.candidateTree, proof.candidateTree);
+  }));
+
+test("wrong repository, base, head, missing object and failed checks never certify a landing", () =>
+  fixture(async f => {
+    const { c, meta } = f;
+    await land(f);
+    const original = await prData();
+    for (const change of [{url:"https://else.test/pull/7"}, {number:42}, {baseRefName:"else"},
+      {headRefOid:"a".repeat(40)}, {isCrossRepository:true}, {mergeCommit:{oid:"b".repeat(40)}}]) {
+      await setPr(change);
+      await assert.rejects(c.setOutcome("s1","success_first"), /repository|base|head|synchronize/);
+      assert.equal(meta.integration,undefined);
+      assert.equal(meta.outcome,undefined);
+      await setPr(original);
+    }
+    process.env.FAKE_BUCKET = "pending";
+    await assert.rejects(c.setOutcome("s1","success_first"),/checks/);
+    assert.equal(meta.pr.receipt.status,"pending_checks");
+    assert.equal(meta.integration,undefined);
+  }));
+
+test("refresh existing PR evidence without discarding user text or duplicating receipts", () =>
+  fixture(async ({c}) => {
+    const first = await c.verify("s1");
+    await c.createPr("s1",{body:"user text"});
+    const second = await c.verify("s1");
+    await c.createPr("s1");
+    await c.createPr("s1");
+    const {body} = await prData();
+    assert.ok(body.startsWith("user text"));
+    assert.ok(!body.includes(first.id) && body.includes(second.id));
+    assert.equal(body.match(/pi-coffee:begin/g).length,1);
   }));

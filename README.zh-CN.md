@@ -122,6 +122,7 @@ Cursor）用 `node scripts/register-clients.mjs` 连接，它会打印确切命�
 | `pi_commit` | 提交 worker worktree 里的全部改动。 |
 | `pi_verify` | 针对精确候选跑验收命令或校验链，并记录证据。 |
 | `pi_evidence` | 列出、读取或重新校验 `pi_verify` 写下的证据包。 |
+| `pi_batch` | 为同一需求下的多名 worker [登记采纳、联合验收并核对实际交付](docs/reference/delivery.md)。 |
 | `pi_review` | 记录逐条要求的结论，以及既有测试改动的批准理由。 |
 | `pi_merge` | 只有当前有效证据、范围合规、工作树干净时才合并。 |
 | `pi_pr` | 推送已验证分支，创建或复用带证据摘要的 GitHub PR。 |
@@ -133,7 +134,7 @@ Cursor）用 `node scripts/register-clients.mjs` 连接，它会打印确切命�
 | `pi_finish` | 记录结局（`success_first`、`success_second`、`taken_over`、`abandoned`）并停止 worker。 |
 | `pi_report` | 按用途统计结局、每任务备注、成本覆盖和“声称成功但无证据”的项。 |
 | `pi_metrics` | 活动与历史会话的用量和成本证据。 |
-| `pi_record_cost` | 登记统筹方的成本证据，含来源与引用。 |
+| `pi_record_cost` | 登记统筹方开销或补录已结束 worker 的最终价格和依据。 |
 | `pi_audit` | 校验哈希链审计日志，或读取最新条目。 |
 | `pi_claim` | 手工声明仓库路径，阻止其他 worker 写入。 |
 | `pi_release` | 释放某个会话持有的声明。 |

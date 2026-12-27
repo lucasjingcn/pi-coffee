@@ -98,6 +98,17 @@ integration, dashboard actions, dependency-aware spawns, and MCP surface hardeni
 [plans/p0-p1-implementation.md](plans/p0-p1-implementation.md). Every item is opt-in; the
 default daemon behavior stays unchanged.
 
+## Delivery gates
+
+See [the implementation plan](plans/delivery-phases-1-3.md) and [the joint delivery guide](reference/delivery.md).
+Run `npm pack` and `bash scripts/probe-package.sh pi-coffee-*.tgz` in a checkout with one tarball.
+Use `bash scripts/probe-image.sh <image>` to test both image and mounted extensions offline.
+
+The evidence filter scans the whole diff, including context and removed lines. A source identifier that
+resembles a credential assignment can trigger it. Check the matching class locally without printing
+values. Keep the filter enabled. If the change is unrelated to the matched code, separate the new
+logic into a focused function and verify the entire resulting patch again.
+
 ## Release
 
 Cutting a release is one reviewed commit plus a tag push; the tag build publishes it.

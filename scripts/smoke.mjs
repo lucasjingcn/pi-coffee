@@ -322,7 +322,17 @@ async function main() {
   r = await mcpCall("pi_record_cost", { id: "smoke-orchestrator", amount: 0.25, currency: "USD", source: "manual", reference: "offline test fixture, not a provider charge", session_ids: [s1.id], control_keys: {[s1.id]:s1.control_key} });
   check("H3 sourced cost registration", !r.isError && r.data?.id === "smoke-orchestrator", r.data);
   r = await mcpCall("pi_metrics", { session_ids: [s1.id] });
-  check("H4 cost evidence reports source and coverage", r.data?.combined?.complete === true && r.data?.orchestrator?.sources?.includes("manual"), r.data);
+  if (!LIVE) {
+    check("H4a token use without a price stays incomplete", r.data?.combined?.complete === false
+      && r.data?.worker?.sources?.unpriced === 1 && r.data?.combined?.total === null, r.data);
+    r = await mcpCall("pi_record_cost", { kind: "worker", id: "smoke-no-charge", amount: 0, currency: "USD",
+      source: "manual", reference: "offline fake worker", session_ids: [s1.id], control_keys: {[s1.id]:s1.control_key} });
+    check("H4b sourced offline zero price", !r.isError && r.data?.amount === 0, r.data);
+    r = await mcpCall("pi_metrics", { session_ids: [s1.id] });
+  }
+  check("H4 cost evidence reports source and coverage", r.data?.orchestrator?.sources?.includes("manual")
+    && (LIVE ? r.data?.combined?.complete === r.data?.worker?.complete
+      : r.data?.combined?.complete === true && r.data?.combined?.total === 0.25), r.data);
 
   // --- model routing + two-strikes (fake pi offline, real models live) --------------------
   await mcpCall("pi_wait", { session_ids: [s3.id], until: "settled", timeout_ms: 60000 });

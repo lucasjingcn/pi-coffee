@@ -4,6 +4,22 @@ All notable changes to pi-coffee are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- Joint delivery with `pi_batch`, scoped demand and work-item reporting, file-level adoption
+  decisions, combined validation, review and one replayable receipt per delivered demand.
+- A standalone worker extension with real offline Pi probes for tarballs and Docker images.
+- Verification of actual PR landing trees, required checks and renewed review after a changed landing.
+- Versioned history summaries and sourced worker pricing. Token use with no verified zero-price
+  reference remains unpriced. See [the delivery guide](docs/reference/delivery.md) for rollback.
+
+### Changed
+
+- The default extension in compiled installs is `dist/pi-coordinator.js`.
+- New joint receipts use the `handed_off` outcome. Back up the full data directory before upgrading.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

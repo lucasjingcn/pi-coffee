@@ -1,0 +1,36 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: pi-coffee-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SMOKE_LIVE: "0"
+      PI_SKIP_VERSION_CHECK: "1"
+      npm_config_audit: "false"
+      npm_config_fund: "false"
+      npm_config_prefer_offline: "true"
+    steps:
+      - uses: builtin:checkout
+      - name: Install locked dependencies
+        run: |
+          node --version
+          npm --version
+          npm ci --ignore-scripts
+      - name: Verify types, offline tests and playbook
+        run: npm run verify
+      - name: Exercise Pi RPC in the exact source-free archive
+        run: |
+          set -eu
+          archive=$(npm pack --silent | tail -n 1)
+          test -f "$archive"
+          bash scripts/probe-package.sh "$archive"
+          sha256sum "$archive"

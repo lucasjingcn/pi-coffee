@@ -33,7 +33,7 @@ jobs:
           node -e "const version = require('./package.json').version; const tag = process.env.GITHUB_REF_NAME || ''; if (tag !== 'v' + version) { console.error('tag ' + tag + ' does not match package version ' + version); process.exit(1); }"
       - run: npm run verify
       - name: Pack npm tarball
-        run: npm pack
+        run: npm pack && bash scripts/probe-package.sh pi-coffee-*.tgz
       # The image is built BEFORE the release is created: if the build fails, a
       # re-run can simply start over (a release that already exists makes
       # `gh release create` fail and would permanently leave the tag without an
@@ -54,6 +54,7 @@ jobs:
             pushes=("$image:$GITHUB_REF_NAME" "$image:latest")
           fi
           docker build "${tags[@]}" .
+          bash scripts/probe-image.sh "$image:$GITHUB_REF_NAME"
           for ref in "${pushes[@]}"; do docker push "$ref"; done
       - name: Create GitHub release
         env:
@@ -89,4 +90,4 @@ jobs:
             echo "pi-coffee@$version is already published; skipping"
             exit 0
           fi
-          npm publish --access public --provenance
+          npm publish ./pi-coffee-*.tgz --access public --provenance

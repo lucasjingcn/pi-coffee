@@ -383,8 +383,12 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
       ? overrides.dataDir
       : env("PI_COFFEE_DATA_DIR") ?? join(homedir(), ".pi-coffee");
 
-  // dist/ or src/ at runtime; the worker extension ships next to the compiled output.
+  // Compiled runs load the standalone bundle next to dist/config.js; running the
+  // TypeScript sources directly (tsx) keeps using the source extension.
   const here = dirname(fileURLToPath(import.meta.url));
+  const defaultExtensionPath = import.meta.url.endsWith(".ts")
+    ? resolve(here, "..", "extensions", "pi-coordinator.ts")
+    : resolve(here, "pi-coordinator.js");
 
   const base: Config = {
     // The docker coord-host rule validates this value, and overrides are applied
@@ -422,8 +426,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
         description: "a positive safe integer",
       },
     ),
-    extensionPath:
-      env("PI_COFFEE_EXTENSION") ?? resolve(here, "..", "extensions", "pi-coordinator.ts"),
+    extensionPath: env("PI_COFFEE_EXTENSION") ?? defaultExtensionPath,
     skillsDir:
       env("PI_COFFEE_SKILLS_DIR") ?? resolve(here, "..", "assets", "superpowers", "skills"),
     token: env("PI_COFFEE_TOKEN") ?? "",

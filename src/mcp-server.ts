@@ -1,5 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash, randomBytes } from "node:crypto";
+import { batchInput } from "./batch.js";
+import { workerPricing } from "./cost-evidence.js";
+import { proofState } from "./history-proof.js";
 import { z } from "zod";
 import type { Coordinator, SessionMeta } from "./manager.js";
 import type { DelegationSpec } from "./types.js";
@@ -35,13 +38,16 @@ function compactMeta(m: SessionMeta) {
     model: m.model,
     provider: m.provider,
     thinking: m.thinking,
-    cost: m.cost,
+    cost: workerPricing(m).amount,
+    cost_source: workerPricing(m).source,
+    proof_status: proofState(m).status,
     context: m.context,
     turns: m.turns ?? 0,
     statsAt: m.statsAt ?? null,
     instructions_sent: m.instructionsSent ?? 0,
     outcome: m.outcome ?? "unrecorded",
     control_required: m.controlKeyHash !== undefined,
+    demand_id: m.spec?.demand_id, work_item: m.spec?.work_item,
     purpose: m.spec?.purpose ?? "unspecified",
     tests_owned_by_codex: m.testsOwnedByCodex ?? null,
     output_tokens: m.tokens?.output ?? 0,
@@ -50,6 +56,7 @@ function compactMeta(m: SessionMeta) {
     extension: m.extension ?? false,
     reclaimed: m.reclaimed ?? null,
     acceptance: m.acceptance ?? null,
+    history_proof: m.historyProof ?? null,
     verification: m.verification ?? null,
     reviewAcceptance: m.reviewAcceptance ?? null,
     candidateReview: m.candidateReview ?? null,
@@ -81,18 +88,22 @@ export function summaryMeta(m: SessionMeta) {
     id: m.id,
     name: m.name,
     status: m.status,
+    demand_id: m.spec?.demand_id, work_item: m.spec?.work_item,
     purpose: m.spec?.purpose ?? "unspecified",
     outcome: m.outcome ?? "unrecorded",
     control_required: m.controlKeyHash !== undefined,
     turns: m.turns ?? 0,
     statsAt: m.statsAt ?? null,
-    cost: m.cost,
+    cost: workerPricing(m).amount,
+    cost_source: workerPricing(m).source,
+    proof_status: proofState(m).status,
     output_tokens: m.tokens?.output ?? 0,
     instructions_sent: m.instructionsSent ?? 0,
     verified: m.verification?.passed ?? false,
     review_accepted: m.reviewAcceptance !== undefined,
     candidate_reviewed: !!m.candidateReview && m.candidateReview.verificationId === m.verification?.id,
-    candidate_review_required: !!m.spec?.requirements?.length || !!m.verification?.existingValidationChanges?.length,
+    candidate_review_required: proofState(m).reviewRequired,
+    remote_delivery: m.pr?.receipt?.status,
     integrated: m.integration !== undefined,
     pendingQuestions: m.pendingQuestions,
     error: m.error,
@@ -135,6 +146,8 @@ export function summaryReport(report: Record<string, unknown>, detail: Detail = 
       worker: worker && {
         currency: worker.currency,
         total: worker.total,
+        known_subtotal: worker.known_subtotal,
+        sources: worker.sources,
         complete: worker.complete,
         missing_session_ids: worker.missing_session_ids,
       },
@@ -158,7 +171,7 @@ export function summaryReport(report: Record<string, unknown>, detail: Detail = 
 export const MCP_TOOL_ORDER = [
   "pi_spawn", "pi_send", "pi_wait", "pi_recover_control", "pi_stop", "pi_resume", "pi_finish",
   "pi_status", "pi_metrics", "pi_record_cost", "pi_tail", "pi_diff", "pi_list", "pi_report",
-  "pi_commit", "pi_verify", "pi_evidence", "pi_review", "pi_merge", "pi_pr", "pi_push", "pi_exec",
+  "pi_commit", "pi_verify", "pi_evidence", "pi_review", "pi_batch", "pi_merge", "pi_pr", "pi_push", "pi_exec",
   "pi_answer", "pi_gc", "pi_claim", "pi_release", "pi_locks", "pi_message", "pi_inbox",
   "pi_board_post", "pi_drain", "pi_board_read", "pi_audit",
 ] as const;
@@ -224,6 +237,8 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
         scope_key: z.string().min(1).optional().describe("Pass a prior pi_spawn scope_key to let this chat's workers coordinate with one another"),
         spec: z
           .object({
+            demand_id: z.string().optional().describe("Stable demand in this repository and shared scope. Requires work_item."),
+            work_item: z.string().optional().describe("Reuse this ID for subsequent attempts at the same part of a demand."),
             goal: z.string().describe("One unambiguous sentence: what must be true when done"),
             scope: z.array(z.string()).describe("Worktree-relative paths the worker may touch"),
             non_goals: z.array(z.string()).optional(),
@@ -620,15 +635,15 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
   );
 
   server.registerTool("pi_record_cost", {
-    title: "Record orchestrator cost evidence",
-    description: "Register a sourced orchestrator cost for explicit sessions. Use a stable record id; identical repeats are idempotent and conflicting repeats fail. Never invent missing usage or savings.",
+    title: "Record orchestrator or final worker cost evidence",
+    description: "Register a sourced orchestrator cost, or kind=worker for a final USD price on one finished session. Use a stable record id; identical repeats are idempotent and conflicting repeats fail. Never invent missing usage or savings.",
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
-    inputSchema: { id: z.string().min(1), amount: z.number().finite().nonnegative(), currency: z.string().regex(/^[A-Z]{3}$/),
+    inputSchema: { kind: z.enum(["orchestrator","worker"]).optional(), id: z.string().min(1), amount: z.number().finite().nonnegative(), currency: z.string().regex(/^[A-Z]{3}$/),
       source: z.enum(["manual", "estimate", "provider"]), reference: z.string().min(1), session_ids: z.array(z.string()).min(1),
       control_keys: z.record(z.string(), z.string()).optional() },
-  }, async ({ control_keys, ...record }) => {
+  }, async ({ control_keys, kind, ...record }) => {
     for (const id of record.session_ids) coord.assertControl(id, control_keys?.[id]);
-    return json(coord.recordCost(record));
+    return json(kind === "worker" ? await coord.priceWorker(record) : coord.recordCost(record));
   });
 
   server.registerTool(
@@ -707,11 +722,11 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       title: "Verify the exact integration candidate",
       description: "Execute the registered acceptance command or validator chain in an isolated merged candidate, then write a durable evidence bundle (manifest + logs + diff) and return its reference. Requires settled worker, committed scoped changes, unchanged acceptance files and clean checked-out target. Worker/target changes or restart invalidate evidence; pi_exec is not verification.",
       annotations: { readOnlyHint: false, idempotentHint: false },
-      inputSchema: { session_id: z.string(), control_key: z.string().optional(), into: z.string().optional(), timeout_ms: z.number().int().min(1000).max(1_800_000).optional() },
+      inputSchema: { session_id: z.string(), control_key: z.string().optional(), into: z.string().optional(), landed: z.boolean().optional().describe("Test the actual merged PR commit after synchronizing the target"), timeout_ms: z.number().int().min(1000).max(1_800_000).optional() },
     },
-    async ({ session_id, control_key, into, timeout_ms }) => {
+    async ({ session_id, control_key, into, timeout_ms, landed }) => {
       coord.assertControl(session_id, control_key);
-      const proof = await coord.verify(session_id, into, timeout_ms);
+      const proof = await coord.verify(session_id, into, timeout_ms, landed);
       return proof.passed ? json(proof) : errorJson(proof);
     },
   );
@@ -755,6 +770,16 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       return json(await coord.review(session_id, verification_id, {requirements, test_changes}));
     },
   );
+
+  server.registerTool("pi_batch", {
+    title:"Hand off and verify a joint delivery",
+    description:"Use handoff with controlled members of one demand, adoption decisions, joint requirements and acceptance_command. Use batch_id and all control_keys for each subsequent action. Verify, review the exact verification_id, then merge locally or confirm an externally merged SHA (optionally check a GitHub PR). Status reads the record. Cancel releases undelivered members.",
+    annotations: { readOnlyHint: false, openWorldHint: true },
+    inputSchema:batchInput,
+  }, async input => {
+    const result = await coord.batch(input);
+    return input.action === "verify" && !result.verification?.passed ? errorJson(result) : json(result);
+  });
 
   server.registerTool(
     "pi_merge",

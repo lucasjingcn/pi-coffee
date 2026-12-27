@@ -1,6 +1,6 @@
 {
   "name": "pi-coffee",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "license": "Apache-2.0",
   "type": "module",
   "description": "MCP server that orchestrates multiple concurrent pi coding agents, each isolated in a git worktree, with file locks and inter-session messaging.",
@@ -16,7 +16,8 @@
     "pi-coffee": "scripts/cli.mjs"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-extension.mjs",
+    "build:extension": "node scripts/build-extension.mjs",
     "prepack": "npm run build",
     "dev": "tsx src/index.ts",
     "start": "node scripts/start.mjs",
@@ -45,6 +46,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "^26.6.6",
+    "esbuild": "0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   },
@@ -58,6 +60,7 @@
     "codex/",
     "deploy/",
     "docs/integrations/",
+    "docs/reference/delivery.md",
     "install.sh",
     "run.sh",
     "smoke.sh",

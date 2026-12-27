@@ -11,9 +11,13 @@ import { LockManager, type ClaimResult, type LockMode, type Lock } from "./locks
 import { resolveRepoIdentity } from "./lock-repo.js";
 import { captureWorkerProcess, stopOwnedWorker, type WorkerProcessIdentity } from "./worker-process.js";
 import { ControlVault } from "./control-vault.js";
+import { assertGroup, batchRef, checkedBatch, checkLanding, checkMembers, demandKey, freezeBatch,
+  parseBatch, verifyBatch, type Batch } from "./batch.js";
+import { demandReport } from "./demand.js";
 import { StateStore } from "./state-store.js";
 import { acceptanceHashes, checkChanges, IntegrationGate, normalizedScope, reviewDiffBase, type Verification, type IntegrationRecord } from "./integration.js";
-import { summarizeCostEvidence, validateCostRecord, type OrchestratorCostRecord } from "./cost-evidence.js";
+import { captureProof, proofState, type HistoryProof } from "./history-proof.js";
+import { workerPricing, type CostSource, summarizeCostEvidence, validateCostRecord, type OrchestratorCostRecord } from "./cost-evidence.js";
 import { PiRpcClient } from "./rpc-client.js";
 import { prepareWorkerAgentDir } from "./worker-agent-dir.js";
 import type { DelegationSpec, PiEvent, UiRequest, UiResponse } from "./types.js";
@@ -25,9 +29,11 @@ import { applySecretPolicy } from "./secrets.js";
 import { evidenceDir, listEvidenceBundles, pruneEvidence, readEvidenceManifest, verifyEvidenceBundle } from "./evidence.js";
 import { DockerSandbox, WORKER_EXTENSION, WORKER_SESSION_DIR, buildWorkerDockerPrefix } from "./sandbox.js";
 import { AcpClient } from "./runner-acp.js";
+import { checkedPr, observeLanding, type TrackedPr } from "./remote-delivery.js";
 import { GhClient, createGhRunner } from "./gh.js";
 import type { WorkerTransport } from "./runner.js";
 import {
+  git,
   commitAll,
   createWorktree,
   currentBranch,
@@ -101,7 +107,7 @@ function isGuardBlock(message: any): boolean {
 
 export type SessionStatus = "starting" | "idle" | "working" | "error" | "stopping" | "stopped";
 
-export type Outcome = "success_first" | "success_second" | "taken_over" | "abandoned";
+export type Outcome = "handed_off" | "success_first" | "success_second" | "taken_over" | "abandoned";
 
 export const HANDOFF_KINDS = ["provider_wait", "provider_timeout", "provider_error", "worker_exited", "shutdown_failed", "recovery_failed", "awaiting_acceptance", "owner_timeout"] as const;
 interface WorkerHandoff {
@@ -127,6 +133,10 @@ export interface SessionMeta {
   lastText?: string;
   lastEntryId?: string;
   cost?: number;
+  costSource?: CostSource;
+  costReference?: string;
+  costRecordId?: string;
+  historyProof?: HistoryProof;
   tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
   context?: { tokens: number | null; contextWindow: number; percent: number | null };
   provider?: string;
@@ -140,6 +150,7 @@ export interface SessionMeta {
   statsAt?: number;
   /** Number of instructions Codex has sent to this session (initial + corrections). */
   instructionsSent?: number;
+  demandRepo?: string;
   outcome?: Outcome;
   outcomeNote?: string;
   /**
@@ -162,7 +173,7 @@ export interface SessionMeta {
   sandbox?: { kind: "worktree" | "docker"; image?: string; imageDigest?: string; network?: "bridge" | "none" };
   runner?: { kind: "pi" | "acp"; command?: string[] };
   /** Pull request created by pi_pr (idempotently reused by later calls). */
-  pr?: { number: number; url: string; state?: string };
+  pr?: TrackedPr;
   blockedBy?: string[];
   /** Characters Codex sent to this worker through the daemon (lower bound on orchestrator output). */
   orchestratorChars?: number;
@@ -294,6 +305,7 @@ export class Coordinator {
   private integrationGate: IntegrationGate;
   private busyRepos = new Set<string>();
   private dispatchingRepos = new Map<string, number>();
+  private batches: Batch[] = [];
   private orchestratorCosts: OrchestratorCostRecord[] = [];
   /**
    * Ids the persisted state recorded as active (starting/idle/working) when the
@@ -323,6 +335,7 @@ export class Coordinator {
     this.audit = new AuditLog({ dir: join(config.dataDir, "audit"), maxBytes: config.auditMaxMb * 1024 * 1024 });
     this.gh = new GhClient(createGhRunner(config.ghBin), () => {
       const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.GH_REPO;
       if (!config.ghAllowEnvToken) delete env.GH_TOKEN;
       if (config.ghToken) env.GH_TOKEN = config.ghToken;
       return env;
@@ -489,7 +502,9 @@ export class Coordinator {
   private async cleanMeta(meta: SessionMeta): Promise<boolean> {
     if (this.isLive(meta.id)) return false;
     if (meta.handoff && meta.handoff.kind !== "awaiting_acceptance") return false;
-    const isFinished = meta.outcome !== undefined && FINISHED_OUTCOMES.has(meta.outcome);
+    const isFinished = meta.outcome !== undefined && (FINISHED_OUTCOMES.has(meta.outcome) ||
+      (meta.outcome==="handed_off" && this.batches.some(b=>b.receipt &&
+        b.members.some(m=>m.session_id===meta.id && m.adoption==="full" && m.workerSha===meta.verification?.workerSha))));
     if ((!isFinished && !(await this.emptyAbandoned(meta))) || meta.status !== "stopped"
       || !meta.worktree || !existsSync(meta.worktree)) return false;
     if (!(await isWorktreeClean(meta.worktree))) return false;
@@ -581,6 +596,7 @@ export class Coordinator {
     for (const meta of this.history) {
       if (meta.status !== "stopped") continue;
       if (meta.outcome !== undefined && FINISHED_OUTCOMES.has(meta.outcome)) continue;
+      if (this.batches.some(b=>!b.cancelledAt && !b.receipt && b.members.some(m=>m.session_id===meta.id))) continue;
       if (now - (meta.lastActivity ?? 0) < finalTtlMs) continue;
       await this.cleanUnfinishedWorktree(meta).catch(() => {});
     }
@@ -683,7 +699,8 @@ export class Coordinator {
     this.logWorkerEvent(meta.id, "finish", {
       outcome,
       turns: typeof meta.turns === "number" ? meta.turns : null,
-      cost: typeof meta.cost === "number" ? meta.cost : null,
+      cost: workerPricing(meta).amount,
+      cost_source: workerPricing(meta).source,
       guard_blocks: counts?.guard_blocks ?? null,
       tool_errors: counts?.tool_errors ?? null,
       dirty,
@@ -840,6 +857,7 @@ export class Coordinator {
     if (days <= 0) return false;
     const reference = meta.lastActivity ?? meta.createdAt;
     if (now - reference <= days * 86_400_000) return false;
+    const facts = captureProof(meta);
     let trimmed = false;
     for (const field of ["lastText", "lastEntryId", "context", "acceptance", "verification",
       "integration", "candidateReview", "reviewAcceptance", "handoff", "workerProcess",
@@ -854,6 +872,7 @@ export class Coordinator {
       trimmed = true;
     }
     if (!trimmed) return false;
+    if (!meta.reclaimed?.fields.includes("slimmed")) meta.historyProof = facts;
     meta.reclaimed = this.reclaimedMarker(meta, true, ["slimmed"]);
     return true;
   }
@@ -991,7 +1010,7 @@ export class Coordinator {
     // it. When the bundle is the one this session's current verification cites,
     // compare its recorded manifest hash too.
     const meta = this.snapshot(sessionId);
-    const recorded = meta.verification?.evidence;
+    const recorded = this.batches.find(b=>b.verification?.evidence.dir===chosen.dir)?.verification?.evidence ?? meta.verification?.evidence;
     let manifestMatches: boolean | undefined;
     if (recorded && recorded.dir === chosen.dir) {
       try {
@@ -1109,6 +1128,7 @@ export class Coordinator {
     const { state } = await this.store.load();
     this.counter = state.counter;
     this.orchestratorCosts = state.orchestratorCosts;
+    this.batches = state.batches;
     this.locks = new LockManager();
     this.mailbox.import(state.mailbox);
     this.board.import(state.board);
@@ -1177,6 +1197,7 @@ export class Coordinator {
       // Include live snapshots so a crash/restart can report in-flight work as
       // stopped history while preserving completed outcomes and tests-ownership metadata.
       history: this.mergedHistory(),
+      batches:this.batches,
       orchestratorCosts: this.orchestratorCosts,
     };
     await this.store.write(data);
@@ -1430,6 +1451,7 @@ export class Coordinator {
 
   async spawn(opts: SpawnOptions = {}): Promise<SessionMeta> {
     validateReviewSpec(opts.spec);
+    if (opts.spec?.demand_id && (!opts.controlKeyHash || !opts.scopeKeyHash)) throw new Error("demand requires controlled workers sharing a scope");
     if (opts.spec?.validators?.length && opts.acceptanceCommand?.trim()) {
       throw new Error("pass spec.validators or acceptance_command, not both");
     }
@@ -1518,6 +1540,10 @@ export class Coordinator {
     // creating anything, so two workstreams with overlapping files are rejected
     // at dispatch instead of mid-flight.
     this.assertRepoAvailable(repoIdentity);
+    if (opts.spec?.demand_id && this.batches.some(b => !b.cancelledAt &&
+      demandKey(this.snapshot(b.members[0].session_id)) === JSON.stringify([repoIdentity, opts.scopeKeyHash, opts.spec!.demand_id]))) {
+      throw new Error("demand already handed off; cancel the pending batch or use a new demand");
+    }
     const scope = normalizedScope(opts.spec?.scope ?? []);
     if (scope.length) {
       const pre = this.locks.claim(id, scope, "rw", repoIdentity);
@@ -1575,6 +1601,7 @@ export class Coordinator {
         files: acceptancePaths, command: opts.acceptanceCommand,
         hashes: originalAcceptanceHashes,
       } : undefined,
+      demandRepo: opts.spec?.demand_id ? repoIdentity : undefined,
       spec: opts.spec ? structuredClone(opts.spec) : undefined,
       ...(this.sandbox ? { sandbox: this.sandbox.record() } : {}),
       runner: { kind: runnerKind, ...(runnerKind === "acp" ? { command: acpCommand } : {}) },
@@ -1746,6 +1773,7 @@ export class Coordinator {
    */
   async resume(id: string, opts: ResumeOptions = {}): Promise<SessionMeta> {
     this.assertNotDraining("resume");
+    this.assertOutsideBatch(id);
     const resumeEntry = this.runtimes.get(id)?.meta ?? this.history.find((entry) => entry.id === id);
     if (resumeEntry?.runner?.kind === "acp") {
       throw new Error("ACP worker sessions cannot be resumed; spawn a new session");
@@ -2126,7 +2154,10 @@ export class Coordinator {
 
       if (includeCost) {
         const stats = await rt.client.getSessionStats();
-        rt.meta.cost = stats.cost;
+        if (!rt.meta.costRecordId) {
+          rt.meta.cost = stats.cost;
+          rt.meta.costSource = "reported";
+        }
         rt.meta.tokens = stats.tokens;
         rt.meta.context = stats.contextUsage;
         rt.meta.turns = stats.assistantMessages ?? rt.meta.turns;
@@ -2350,7 +2381,7 @@ export class Coordinator {
   /** Reject dependency graphs with cycles (including cycles already recorded in history). */
   private assertDependencyGraphAcyclic(): void {
     const graph = new Map<string, string[]>();
-    for (const meta of this.knownSessions()) graph.set(meta.id, meta.blockedBy ?? []);
+    for (const meta of this.mergedHistory()) graph.set(meta.id, meta.blockedBy ?? []);
     const visiting = new Set<string>();
     const done = new Set<string>();
     const visit = (id: string, path: string[]): void => {
@@ -2369,7 +2400,17 @@ export class Coordinator {
 
   private dependencySatisfied(meta: SessionMeta): { satisfied: boolean; failed: boolean; label: string } {
     const label = `${meta.id} (${meta.outcome ?? meta.status})`;
-    if (meta.integration) return { satisfied: true, failed: false, label };
+    if (meta.outcome==="handed_off") {
+      const full=this.batches.some(b=>b.receipt && b.members.some(m=>m.session_id===meta.id && m.adoption==="full"));
+      return { satisfied:full,failed:!full,label:full ? label : label+" (not fully adopted)" };
+    }
+    const facts = proofState(meta);
+    if (facts.status === "unknown") return { satisfied: false, failed: true,
+      label: label + " (historical proof unavailable; verify a fresh candidate before depending on it)" };
+    if (facts.status === "expired" && meta.outcome && FINISHED_OUTCOMES.has(meta.outcome)
+      && facts.kind === "passed" && (!facts.reviewRequired || facts.reviewed)
+      && (facts.mergedSha || !facts.changed)) return { satisfied: true, failed: false, label };
+    if (meta.integration && (!meta.verification || facts.mergedSha)) return { satisfied: true, failed: false, label };
     if (meta.outcome === "abandoned" || meta.status === "error") return { satisfied: false, failed: true, label };
     if (meta.outcome !== undefined && meta.verification?.passed && !meta.verification.codeChanged) {
       return { satisfied: true, failed: false, label };
@@ -2385,7 +2426,7 @@ export class Coordinator {
   private assertDependenciesSatisfied(ids: string[]): void {
     if (ids.length > 32) throw new Error("blocked_by accepts at most 32 session ids");
     this.assertDependencyGraphAcyclic();
-    const known = new Map(this.knownSessions().map((meta) => [meta.id, meta] as const));
+    const known = new Map(this.mergedHistory().map((meta) => [meta.id, meta] as const));
     const unknown = ids.filter((id) => !known.has(id));
     if (unknown.length) throw new Error(`unknown dependency: ${unknown.join(", ")}`);
     const results = ids.map((id) => ({ ...this.dependencySatisfied(known.get(id)!), id }));
@@ -2404,8 +2445,14 @@ export class Coordinator {
     }
   }
 
+  private assertOutsideBatch(id: string): void {
+    if (this.batches.some(b => !b.cancelledAt && !b.receipt && b.members.some(m => m.session_id === id)))
+      throw new Error("worker has a pending batch handoff; cancel it before modifying the worker");
+  }
+
   private assertUnfinished(rt: Runtime): void {
     if (rt.meta.outcome !== undefined) throw new Error(`session ${rt.meta.id} is finished`);
+    this.assertOutsideBatch(rt.meta.id);
     if (rt.meta.status === "stopping") throw new Error("session is stopping; worker is not writable");
     if (rt.meta.handoff?.kind === "shutdown_failed") throw new Error("worker shutdown is unconfirmed; resolve shutdown before further mutations");
   }
@@ -2563,10 +2610,10 @@ export class Coordinator {
       const proof = await this.integrationGate.assertCurrent(rt.meta, rt.meta.verification.targetBranch, false, false);
       validateCandidateReview(rt.meta.spec, proof.existingValidationChanges, input);
       const record = { ...structuredClone(input), verificationId, reviewedAt: Date.now() };
-      rt.meta.candidateReview = record;
-      this.scheduleSave();
       await this.auditStrict("orchestrator", "review", id, { verificationId,
         requirements: input.requirements.length, testChanges: input.test_changes.length });
+      rt.meta.candidateReview = record;
+      this.scheduleSave();
       return structuredClone(record);
     });
   }
@@ -2585,31 +2632,41 @@ export class Coordinator {
     rt.meta.candidateReview = undefined;
   }
 
-  private async withRepoGuard<T>(rt: Runtime, fn: () => Promise<T>): Promise<T> {
+  private async withRepoGuard<T>(rt: Pick<Runtime,"repoIdentity">, fn: () => Promise<T>): Promise<T> {
     this.assertRepoAvailable(rt.repoIdentity);
     if (this.dispatchingRepos.has(rt.repoIdentity)) throw new Error("repository has a dispatch in flight; retry after it settles");
     this.busyRepos.add(rt.repoIdentity);
     try { return await fn(); } finally { this.busyRepos.delete(rt.repoIdentity); }
   }
 
-  async verify(id: string, into?: string, timeoutMs = 600_000): Promise<Verification> {
+  async verify(id: string, into?: string, timeoutMs = 600_000, verifyLanded = false): Promise<Verification> {
     const rt = this.get(id);
     this.assertUnfinished(rt);
     this.assertSandboxMatches(rt.meta);
     return this.withRepoGuard(rt, async () => {
       await rt.client.refreshStreaming();
       if (rt.client.isStreaming || rt.meta.pendingQuestions.length) throw new Error("settle the worker and its questions before verification");
-      rt.meta.verification = undefined;
+      const prior = rt.meta.verification;
+      const branch = into ?? await currentBranch(rt.meta.repo);
+      if (verifyLanded && (!prior || prior.targetBranch !== branch || prior.workerSha !== await resolveRef(rt.meta.worktree, "HEAD"))) {
+        throw new Error("landed verification requires the original PR, worker and target");
+      }
+      const landed = verifyLanded && prior ? await observeLanding(this.gh, rt.meta, prior)
+        .finally(() => this.scheduleSave()) : undefined;
+      if (!verifyLanded && rt.meta.pr?.state === "MERGED") throw new Error("use pi_verify landed=true for merged PR");
+      // Keep the original binding retryable if the landed run throws before writing a proof.
+      rt.meta.verification = landed && prior ? { ...prior, passed: false } : undefined;
       rt.meta.integration = undefined;
       rt.meta.candidateReview = undefined;
-      const proof = await this.integrationGate.verify(rt.meta, into ?? await currentBranch(rt.meta.repo),
+      this.scheduleSave();
+      const proof = await this.integrationGate.verify(rt.meta, branch,
         (cwd, command, validatorTimeout, env) => {
           const effectiveTimeout = validatorTimeout ?? timeoutMs;
           return this.sandbox
             ? this.sandbox.run(cwd, command, effectiveTimeout, env, rt.meta.repo)
             : runCommand(command, cwd, effectiveTimeout, false, env);
         },
-        timeoutMs);
+        timeoutMs, landed);
       // Audit before the proof becomes usable: `pi_merge` only re-checks the
       // recorded verification (assertCurrent), so writing it first would let a
       // failed audit append still leave a mergeable "passed" candidate behind.
@@ -2620,6 +2677,180 @@ export class Coordinator {
       if (proof.passed) this.verificationCount += 1;
       this.scheduleSave();
       return proof;
+    });
+  }
+
+  /** A handoff freezes candidates. Only an exact joint receipt closes their workstreams. */
+  async batch(value: unknown) {
+    const input = parseBatch(value);
+    const { action } = input;
+    const existing = this.batches.find((b) => b.id === input.batch_id);
+    if (action === "handoff" && input.batch_id) throw new Error("handoff must create a new batch");
+    const ids = (existing?.members ?? input.members ?? []).map((m) => m.session_id);
+    if (!ids.length || (action !== "handoff" && !existing))
+      throw new Error("unknown batch or missing handoff members");
+    for (const id of ids) this.assertControl(id, input.control_keys[id]);
+    const snapshots = ids.map((id) => this.snapshot(id));
+    assertGroup(snapshots);
+    const first = snapshots[0];
+    const repo = first.repo;
+    const view = (b: Batch) =>
+      structuredClone({
+        ...b,
+        demand_id: first.spec!.demand_id,
+        candidate_ref: b.verification?.passed && !b.cancelledAt && !b.receipt ? batchRef(b) : undefined,
+      });
+    if (existing && action === "status") return view(existing);
+    if (existing?.receipt) {
+      const r = existing.receipt;
+      if (
+        input.verification_id !== r.verificationId ||
+        (action === "merge"
+          ? r.via !== "local"
+          : action !== "confirm" || input.merged_sha !== r.mergedSha || input.pr_number !== r.pr)
+      )
+        throw new Error("conflicting action on delivered batch");
+      await this.flush();
+      return view(existing);
+    }
+    if (existing?.cancelledAt) throw new Error("batch already cancelled");
+    return this.withRepoGuard({ repoIdentity: first.demandRepo! }, async () => {
+      const audit = (b: Batch, phase: string, extra: Record<string, unknown> = {}) =>
+        this.auditStrict("orchestrator", "batch_" + action, b.id, { phase, ids, ...extra });
+      const release = async (b: Batch) => {
+        if (b.verification?.passed)
+          await git(repo, ["update-ref", "-d", batchRef(b), b.verification.commit]).catch(() =>
+            logLine("batch", "retained changed or unavailable candidate ref for " + b.id),
+          );
+      };
+      if (existing && action === "cancel") {
+        await audit(existing, "cancelled");
+        existing.cancelledAt = Date.now();
+        await this.flush();
+        await release(existing);
+        return view(existing);
+      }
+      if (resolveRepoIdentity(repo) !== first.demandRepo) throw new Error("batch repository identity changed");
+      const runtimes = ids.map((id) => this.get(id));
+      const metas = runtimes.map((rt) => rt.meta);
+      for (const rt of runtimes) {
+        this.assertSandboxMatches(rt.meta);
+        if (rt.repoIdentity !== first.demandRepo || rt.meta.handoff?.kind === "shutdown_failed" || rt.stopping)
+          throw new Error("unsettled batch member");
+        if (rt.meta.status !== "stopped") {
+          await rt.client.refreshStreaming();
+          if (rt.client.isStreaming) throw new Error("settle all batch workers");
+        }
+      }
+      const key = demandKey(first);
+      if (
+        this.mergedHistory().some(
+          (s) =>
+            demandKey(s) === key &&
+            s.spec?.purpose === "implementation" &&
+            !ids.includes(s.id) &&
+            s.outcome !== "abandoned",
+        )
+      )
+        throw new Error("include all implementation members of the demand");
+      const gate = this.integrationGate;
+      if (!existing) {
+        if (this.batches.some((b) => !b.cancelledAt && demandKey(this.snapshot(b.members[0].session_id)) === key))
+          throw new Error("demand already has a batch");
+        const b = await freezeBatch(input, metas, await currentBranch(repo));
+        await checkMembers(b, metas, gate);
+        await audit(b, "frozen", { target: b.targetSha });
+        this.batches.push(b);
+        await this.flush();
+        return view(b);
+      }
+      const b = existing;
+      await checkMembers(b, metas, gate, action === "confirm");
+      if (action === "verify") {
+        if (b.verification?.passed) throw new Error("batch verified; review its exact id or cancel");
+        await audit(b, "starting");
+        const v = await verifyBatch(
+          b,
+          metas,
+          gate,
+          (cwd, command, timeout, env) =>
+            this.sandbox
+              ? this.sandbox.run(cwd, command, timeout ?? 600000, env, repo)
+              : runCommand(command, cwd, timeout ?? 600000, false, env),
+          600000,
+        );
+        await audit(b, "result", { id: v.id, passed: v.passed, tree: v.tree, manifest: v.evidence.manifestSha256 });
+        if (v.passed) await git(repo, ["update-ref", batchRef(b), v.commit, "0".repeat(v.commit.length)]);
+        b.verification = v;
+        await this.flush();
+        return view(b);
+      }
+      const v = await checkedBatch(b, repo, this.config.dataDir, gate, input.verification_id);
+      if (action === "review") {
+        if (!input.review) throw new Error("joint review required");
+        validateCandidateReview({ requirements: v.requirements }, v.existingValidationChanges, input.review);
+        await audit(b, "approved", { verificationId: v.id });
+        b.review = { ...input.review, verificationId: v.id, reviewedAt: Date.now() };
+        await this.flush();
+        return view(b);
+      }
+      if (!b.review || b.review.verificationId !== v.id) throw new Error("joint review required before delivery");
+      validateCandidateReview({ requirements: v.requirements }, v.existingValidationChanges, b.review);
+      let sha = input.merged_sha,
+        checks: string[] | undefined;
+      if (action === "confirm") {
+        if (!sha) throw new Error("external confirmation requires merged_sha");
+        if (b.observed?.pr && (b.observed.pr !== input.pr_number || b.observed.sha !== sha))
+          throw new Error("retry with the observed PR and landing");
+        if (input.pr_number) {
+          const pr = await this.gh.viewPr(repo, input.pr_number);
+          if (
+            pr.number !== input.pr_number ||
+            pr.url !== (await this.gh.repoUrl(repo)) + "/pull/" + pr.number ||
+            pr.state !== "MERGED" ||
+            pr.mergeCommit !== sha ||
+            pr.baseRefName !== b.targetBranch ||
+            pr.isCrossRepository !== false ||
+            pr.headRefOid !== v.commit
+          )
+            throw new Error("batch PR identity or landing mismatch");
+        }
+        b.observed = { sha, at: Date.now(), status: "pending_verification", pr: input.pr_number };
+        await this.flush();
+        if (input.pr_number) checks = await this.gh.checkRequired(repo, input.pr_number);
+        await checkLanding(b, repo, sha);
+      } else if (action !== "merge" || b.observed) throw new Error("use confirm to reconcile the observed landing");
+      await audit(b, "starting", { verificationId: v.id, sha, tree: v.tree });
+      for (const rt of runtimes)
+        if (rt.meta.status !== "stopped") await this.stop(rt.meta.id, { preserveWorktree: true });
+      await checkMembers(b, metas, gate, action === "confirm");
+      await checkedBatch(b, repo, this.config.dataDir, gate, v.id);
+      if (!sha) {
+        // A fast-forward of the exact tested commit cannot synthesize another merge tree.
+        await git(repo, ["-c", "core.hooksPath=/dev/null", "merge", "--ff-only", v.commit]);
+        sha = v.commit;
+      }
+      await checkLanding(b, repo, sha);
+      await audit(b, "delivered", { verificationId: v.id, sha, tree: v.tree });
+      b.receipt = {
+        mergedSha: sha,
+        tree: v.tree,
+        verificationId: v.id,
+        at: Date.now(),
+        via: action === "merge" ? "local" : input.pr_number ? "github" : "external",
+        ...(input.pr_number ? { pr: input.pr_number, checks } : {}),
+      };
+      delete b.observed;
+      for (const meta of metas) {
+        meta.outcome = "handed_off";
+        meta.outcomeNote = "Joint delivery " + b.id;
+        this.archive(meta);
+      }
+      await this.flush();
+      await release(b);
+      for (const meta of metas) await this.emitFinishEvent(meta, "handed_off");
+      this.notifyWaiters();
+      return view(b);
     });
   }
 
@@ -2669,20 +2900,28 @@ export class Coordinator {
       await this.integrationGate.assertCurrent(rt.meta, base);
       await pushBranch(rt.meta.repo, this.config.ghRemote, rt.meta.branch);
       const existing = await this.gh.findPr(rt.meta.repo, rt.meta.branch);
+      const evidence = this.renderPrBody(rt, proof);
+      const binding = { base, head: proof.workerSha, verificationId: proof.id, targetSha: proof.targetSha };
       if (existing) {
-        rt.meta.pr = { number: existing.number, url: existing.url, ...(existing.state ? { state: existing.state } : {}) };
+        const view = await checkedPr(this.gh, rt.meta.repo, existing, rt.meta.branch, proof);
+        if (view.state !== "OPEN" || view.body === undefined) throw new Error("open PR and readable body required");
+        await this.gh.updateEvidence(rt.meta.repo, existing.number, view.body, evidence);
+        rt.meta.pr = { ...existing, ...binding };
         this.scheduleSave();
         await this.auditStrict("orchestrator", "pr", id, { number: existing.number, reused: true });
         return { created: false, pr: rt.meta.pr };
       }
       const title = (opts.title ?? `pi-coffee: ${rt.meta.spec?.goal ?? rt.meta.name}`).slice(0, 200);
-      const body = opts.body ?? this.renderPrBody(rt, proof);
+      const body = [opts.body, evidence].filter(Boolean).join("\n\n");
       const label = opts.label ?? this.config.prLabel;
       const pr = await this.gh.createPr(rt.meta.repo, {
         base, head: rt.meta.branch, title, body, ...(label ? { label } : {}),
       });
       if (label) await this.gh.addLabel(rt.meta.repo, pr.number, label);
-      rt.meta.pr = { number: pr.number, url: pr.url };
+      const view = await checkedPr(this.gh, rt.meta.repo, pr, rt.meta.branch, proof);
+      if (view.state !== "OPEN" || view.body === undefined) throw new Error("expected a readable open PR");
+      await this.gh.updateEvidence(rt.meta.repo, pr.number, view.body, evidence);
+      rt.meta.pr = { number: pr.number, url: pr.url, ...binding };
       this.scheduleSave();
       await this.auditStrict("orchestrator", "pr", id, { number: pr.number, created: true, base });
       return { created: true, pr: rt.meta.pr };
@@ -2691,8 +2930,9 @@ export class Coordinator {
 
   private renderPrBody(rt: Runtime, proof: Verification): string {
     const lines = [
+      "<!-- pi-coffee:begin -->",
       "## pi-coffee verification evidence",
-      `- Session: ${rt.meta.id} (${rt.meta.spec?.goal ?? rt.meta.name})`,
+      `- Session: ${rt.meta.id} (${(rt.meta.spec?.goal ?? rt.meta.name).replace(/[\r\n]+/g, " ")})`,
       `- Verification: ${proof.id}`,
       `- Worker: ${proof.workerSha}`,
       `- Target: ${proof.targetBranch} @ ${proof.targetSha}`,
@@ -2702,35 +2942,29 @@ export class Coordinator {
       `- Changed files: ${proof.changedFiles.length}`,
       "",
       "Generated by pi-coffee; merge only through the review/verification gate.",
+      "<!-- pi-coffee:end -->",
     ];
     return lines.join("\n");
   }
 
-  /**
-   * Adopt a merged merge-queue PR as this session's integration record.
-   *
-   * `pi_merge mode=merge-queue` deliberately writes nothing local (the merge has
-   * not happened yet), but finishing a code-changing session requires an
-   * integration record. Without this reconciliation a merge-queue session could
-   * never be finished, and the README's "re-verify and finish" advice failed.
-   * This only records what GitHub reports: the PR must be MERGED and expose a
-   * merge commit, and `assertCurrent` then still proves that commit is in the
-   * target branch's history.
-   */
   private async reconcileMergeQueueIntegration(rt: Runtime): Promise<void> {
-    if (rt.meta.integration || !rt.meta.pr || !rt.meta.verification) return;
-    const proof = rt.meta.verification;
-    const viewed = await this.gh.viewPr(rt.meta.repo, rt.meta.pr.number).catch(() => undefined);
-    if (!viewed || String(viewed.state ?? "").toUpperCase() !== "MERGED" || !viewed.mergeCommit) return;
-    rt.meta.integration = {
-      workerSha: proof.workerSha,
-      targetBranch: proof.targetBranch,
-      previousTargetSha: proof.targetSha,
-      mergedSha: viewed.mergeCommit,
-      candidateTree: proof.candidateTree,
-      integratedAt: Date.now(),
+    const meta = rt.meta;
+    const proof = meta.verification;
+    if (meta.integration || !meta.pr || !proof) return;
+    if (!proof.landedSha && meta.pr.verificationId !== proof.id) throw new Error("PR proof changed; verify the landed commit");
+    const landing = await observeLanding(this.gh, meta, proof).finally(() => this.scheduleSave());
+    if (proof.candidateTree !== landing.tree || (proof.landedSha && proof.landedSha !== landing.sha)) {
+      throw new Error("merged tree differs from candidate; run pi_verify landed=true, review and finish again");
+    }
+    const integration = {
+      workerSha: proof.workerSha, targetBranch: proof.targetBranch,
+      previousTargetSha: landing.target, mergedSha: landing.sha, candidateTree: landing.tree, integratedAt: Date.now(),
     };
-    rt.meta.pr = { ...rt.meta.pr, state: viewed.state };
+    await this.integrationGate.assertCurrent({ ...meta, integration }, proof.targetBranch, true);
+    await this.auditStrict("orchestrator", "remote_integration", meta.id,
+      { mergedSha: landing.sha, verificationId: proof.id, tree: landing.tree });
+    landing.receipt.status = "verified";
+    meta.integration = integration;
     this.scheduleSave();
   }
 
@@ -2746,23 +2980,15 @@ export class Coordinator {
       }
       const base = into ?? proof.targetBranch;
       await this.integrationGate.assertCurrent(rt.meta, base);
-      await pushBranch(rt.meta.repo, this.config.ghRemote, rt.meta.branch);
-      if (!rt.meta.pr) {
-        const existing = await this.gh.findPr(rt.meta.repo, rt.meta.branch);
-        if (!existing) throw new Error("create a pull request first with pi_pr");
-        rt.meta.pr = { number: existing.number, url: existing.url, ...(existing.state ? { state: existing.state } : {}) };
+      if (!rt.meta.pr || rt.meta.pr.verificationId !== proof.id || rt.meta.pr.base !== base) {
+        throw new Error("create or refresh the verified pull request first with pi_pr");
       }
-      const viewed = await this.gh.viewPr(rt.meta.repo, rt.meta.pr.number);
-      if (viewed.state && viewed.state.toUpperCase() !== "OPEN") {
-        throw new Error(`pull request ${viewed.number} is ${viewed.state}; only an open PR can be queued`);
-      }
-      if (!viewed.headRefOid || viewed.headRefOid !== proof.workerSha) {
-        throw new Error(`pull request head ${viewed.headRefOid ?? "unknown"} does not match verified worker ${proof.workerSha}; push and re-verify first`);
-      }
+      const viewed = await checkedPr(this.gh, rt.meta.repo, rt.meta.pr, rt.meta.branch, proof);
+      if (viewed.state !== "OPEN") throw new Error("only an open PR can be queued");
       await this.auditStrict("orchestrator", "merge_queue", id, { number: rt.meta.pr.number, base, phase: "starting" });
       // Merge method is repository policy (merge-queue rules): a repo that only
       // allows merge commits rejects --squash.
-      await this.gh.queueMerge(rt.meta.repo, rt.meta.pr.number, this.config.prMergeMethod);
+      await this.gh.queueMerge(rt.meta.repo, rt.meta.pr.number, this.config.prMergeMethod, proof.workerSha);
       this.scheduleSave();
       await this.auditBestEffort("orchestrator", "merge_queue_complete", id, { number: rt.meta.pr.number, base });
       return { ok: true, queued: true, pr: rt.meta.pr, note: "merge queue accepted the PR; verify the merged commit before recording success" };
@@ -3139,12 +3365,14 @@ export class Coordinator {
     note?: string,
     stopOpts: { removeWorktree?: boolean; deleteBranch?: boolean; preserveWorktree?: boolean } = {},
   ): Promise<void> {
+    if (outcome === "handed_off") throw new Error("only a verified batch receipt can close handoffs");
     if (outcome === "taken_over" && !note?.trim()) {
       throw new Error("taken_over requires a nonempty note explaining the takeover reason");
     }
     if (note !== undefined) note = this.scrubSecrets(note, "outcome note");
     const rt = this.runtimes.get(id);
     if (!rt) {
+      this.assertOutsideBatch(id);
       const historic = this.history.find((entry) => entry.id === id);
       if (!historic) throw new Error(`unknown session: ${id}`);
       if (historic.shutdownUnconfirmed) throw new Error("orphan worker shutdown unconfirmed; stop it before recording outcomes");
@@ -3195,8 +3423,8 @@ export class Coordinator {
         // actually merged. Fill it from GitHub (read-only) so a verified session
         // can be finished once its queued PR landed; still fails closed when the
         // PR is missing, open, or not merged.
-        if (proof.codeChanged) await this.reconcileMergeQueueIntegration(rt);
-        await this.integrationGate.assertCurrent(rt.meta, proof.targetBranch, proof.codeChanged);
+        if (proof.codeChanged || rt.meta.pr) await this.reconcileMergeQueueIntegration(rt);
+        await this.integrationGate.assertCurrent(rt.meta, proof.targetBranch, proof.codeChanged || !!rt.meta.pr);
       }
       rt.meta.outcome = outcome;
       if (note !== undefined) rt.meta.outcomeNote = note;
@@ -3284,6 +3512,7 @@ export class Coordinator {
     const all = [...byId.values()];
 
     const counts: Record<Outcome | "unrecorded", number> = {
+      handed_off: 0,
       success_first: 0,
       success_second: 0,
       taken_over: 0,
@@ -3298,15 +3527,17 @@ export class Coordinator {
     const inconsistentOutcomes: { id: string; reasons: string[] }[] = [];
     const tasks = all.map((session) => {
       const outcome = session.outcome ?? "unrecorded";
+      const facts = proofState(session);
+      const price = workerPricing(session);
       if (FINISHED_OUTCOMES.has(outcome as Outcome)) {
         const reasons: string[] = [];
-        if (!session.reviewAcceptance && !session.verification?.passed) reasons.push("missing passing verification or read-only acceptance");
-        if (session.reviewAcceptance && session.spec?.purpose !== "review" && session.spec?.purpose !== "investigation") {
+        if (facts.status === "unknown") reasons.push("historical proof unavailable after legacy cleanup");
+        else if (facts.kind !== "read_only" && facts.kind !== "passed") reasons.push("missing passing verification or read-only acceptance");
+        if (facts.kind === "read_only" && session.spec?.purpose !== "review" && session.spec?.purpose !== "investigation") {
           reasons.push("read-only acceptance on non-review workstream");
         }
-        if (session.verification?.codeChanged && !session.integration) reasons.push("missing integration");
-        if (!session.reviewAcceptance && (session.spec?.requirements?.length || session.verification?.existingValidationChanges?.length)
-          && (!session.candidateReview || session.candidateReview.verificationId !== session.verification?.id)) reasons.push("missing candidate review");
+        if (facts.changed && !facts.mergedSha) reasons.push("missing integration");
+        if (facts.kind !== "read_only" && facts.reviewRequired && !facts.reviewed) reasons.push("missing candidate review");
         if (session.status === "starting" || session.status === "working") reasons.push("worker still active");
         if (reasons.length) inconsistentOutcomes.push({ id: session.id, reasons });
       }
@@ -3321,12 +3552,15 @@ export class Coordinator {
         status: session.status,
         outcome: session.outcome ?? "unrecorded",
         purpose,
+        demand_id:session.spec?.demand_id, work_item:session.spec?.work_item,
         instructions_sent: session.instructionsSent ?? 0,
         note: session.outcomeNote,
         tests_owned_by_codex: session.testsOwnedByCodex ?? null,
-        review_accepted: session.reviewAcceptance !== undefined,
-        candidate_reviewed: !!session.candidateReview && session.candidateReview.verificationId === session.verification?.id,
-        cost: session.cost,
+        review_accepted: facts.kind === "read_only",
+        candidate_reviewed: facts.reviewed,
+        proof: facts,
+        cost: price.amount,
+        cost_source: price.source,
         output_tokens: session.tokens?.output ?? 0,
       };
     });
@@ -3336,6 +3570,7 @@ export class Coordinator {
     const percentages = Object.fromEntries(Object.entries(counts).map(([key, value]) => [key, pct(value)]));
 
     return {
+      ...demandReport(this.mergedHistory(), all, this.batches, this.orchestratorCosts),
       total_tasks: total,
       active_tasks: activeTasks,
       archived_tasks: history.length,
@@ -3351,6 +3586,45 @@ export class Coordinator {
       tasks,
       note: "One 'task' = one worker workstream/session. Overall counts and rates include all purposes, not implementation contribution. Purpose is assigned by spec, not inferred from names or outcomes; unspecified means it was not recorded. Actual code contribution requires diff and integration evidence; direct orchestrator work is not measured here. Recorded successes with missing current proof or active workers appear in inconsistent_outcomes and must not be treated as verified current evidence. unrecorded means the workstream was never closed with an outcome.",
     };
+  }
+
+  /** A sourced final correction is a replacement, never an extra orchestrator charge. */
+  async priceWorker(value: unknown) {
+    const record = validateCostRecord(value);
+    if (record.session_ids.length !== 1 || record.currency !== "USD")
+      throw new Error("worker pricing needs one session and USD");
+    const id = record.session_ids[0];
+    const session = this.snapshot(id);
+    if (!session.outcome || session.status !== "stopped") throw new Error("price only a finished stopped worker");
+    if (record.amount === 0 && record.source === "estimate")
+      throw new Error("a zero price needs a manual or provider reference");
+    const ref = this.scrubSecrets(record.reference, "worker price reference");
+    const recordId = this.scrubSecrets(record.id, "worker price id");
+    const apply = { cost: record.amount, costSource: record.source, costReference: ref, costRecordId: recordId };
+    const existing = this.knownSessions().find((m) => m.costRecordId === recordId);
+    if (
+      existing &&
+      (existing.id !== id ||
+        existing.cost !== record.amount ||
+        existing.costSource !== record.source ||
+        existing.costReference !== ref)
+    )
+      throw new Error("worker price record conflicts with prior evidence");
+    if (session.costRecordId && session.costRecordId !== recordId)
+      throw new Error("worker already has a final price");
+    if (!existing) {
+      await this.auditStrict("orchestrator", "worker_price", id, {
+        recordId,
+        amount: record.amount,
+        source: record.source,
+      });
+      if (this.knownSessions().some((m) => m.costRecordId === recordId || (m.id === id && m.costRecordId))) {
+        throw new Error("concurrent pricing update; retry");
+      }
+      for (const meta of this.knownSessions()) if (meta.id === id) Object.assign(meta, apply);
+    }
+    await this.flush();
+    return workerPricing(this.snapshot(id));
   }
 
   /** Register sourced orchestrator accounting data without inventing missing costs. */
@@ -3370,7 +3644,8 @@ export class Coordinator {
   }
 
   async metrics(sessionIds?: string[]): Promise<Record<string, unknown>> {
-    await Promise.all([...this.runtimes.values()].map((rt) => this.refreshStats(rt, true)));
+    await Promise.all([...this.runtimes.values()].filter(rt => !sessionIds || sessionIds.includes(rt.meta.id))
+      .map((rt) => this.refreshStats(rt, true)));
     return summarizeCostEvidence({ active: this.list(), history: this.history,
       orchestrator_records: this.orchestratorCosts, session_ids: sessionIds });
   }
@@ -3389,6 +3664,7 @@ function renderSpec(spec?: DelegationSpec): string {
     `Goal: ${spec.goal}`,
     `Scope (ONLY touch these paths): ${spec.scope.join(", ")}`,
   ];
+  if (spec.demand_id) lines.push("Demand " + spec.demand_id + " / work item " + spec.work_item);
   if (spec.non_goals?.length) lines.push(`Out of scope / do NOT touch: ${spec.non_goals.join(", ")}`);
   if (spec.contracts?.length) lines.push(`Contracts to honor: ${spec.contracts.join("; ")}`);
   if (spec.constraints?.length) lines.push(`Constraints: ${spec.constraints.join("; ")}`);

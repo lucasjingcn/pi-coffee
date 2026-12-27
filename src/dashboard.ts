@@ -15,6 +15,7 @@
  * token. Responses come from an explicit field allowlist, so key hashes, worker
  * process identities and the token never reach HTML or JSON.
  */
+import { workerPricing } from "./cost-evidence.js";
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { IntegrationRecord, Verification } from "./integration.js";
@@ -172,7 +173,7 @@ function summarize(meta: SessionMeta): SessionSummary {
     provider: meta.provider,
     model: meta.model,
     thinking: meta.thinking,
-    cost: meta.cost,
+    cost: workerPricing(meta).amount ?? undefined,
     turns: meta.turns ?? 0,
     outputTokens: meta.tokens?.output ?? 0,
     branch: meta.branch,
