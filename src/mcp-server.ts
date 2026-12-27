@@ -707,11 +707,11 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       title: "Verify the exact integration candidate",
       description: "Execute the registered acceptance command or validator chain in an isolated merged candidate, then write a durable evidence bundle (manifest + logs + diff) and return its reference. Requires settled worker, committed scoped changes, unchanged acceptance files and clean checked-out target. Worker/target changes or restart invalidate evidence; pi_exec is not verification.",
       annotations: { readOnlyHint: false, idempotentHint: false },
-      inputSchema: { session_id: z.string(), control_key: z.string().optional(), into: z.string().optional(), timeout_ms: z.number().int().min(1000).max(1_800_000).optional() },
+      inputSchema: { session_id: z.string(), control_key: z.string().optional(), into: z.string().optional(), landed: z.boolean().optional().describe("Test the actual merged PR commit after synchronizing the target"), timeout_ms: z.number().int().min(1000).max(1_800_000).optional() },
     },
-    async ({ session_id, control_key, into, timeout_ms }) => {
+    async ({ session_id, control_key, into, timeout_ms, landed }) => {
       coord.assertControl(session_id, control_key);
-      const proof = await coord.verify(session_id, into, timeout_ms);
+      const proof = await coord.verify(session_id, into, timeout_ms, landed);
       return proof.passed ? json(proof) : errorJson(proof);
     },
   );

@@ -21,6 +21,9 @@ export interface Verification {
   targetSha: string;
   targetBranch: string;
   candidateTree: string;
+  /** A read-only rerun on the actual landed commit, never a new merge permit. */
+  landedSha?: string;
+  attributionTarget?: string;
   command: string;
   /** Per-validator records when a chain ran; omitted on legacy single-command records. */
   validators?: ValidatorResult[];
@@ -197,6 +200,7 @@ export class IntegrationGate {
     branch: string,
     execute: (cwd: string, command: string, timeoutMs?: number, env?: Record<string, string>) => Promise<Verification["result"]>,
     budgetMs?: number,
+    landed?: { sha: string; target: string },
   ): Promise<Verification> {
     if (meta.status !== "idle" && meta.status !== "stopped") throw new Error("worker must be settled before verification");
     const validators = resolveValidators(meta);
@@ -209,9 +213,11 @@ export class IntegrationGate {
     if (!(await isWorktreeClean(meta.worktree))) throw new Error("commit worker changes before verification");
     const workerSha = await resolveRef(meta.worktree, "HEAD");
     if (workerSha !== await resolveRef(meta.repo, `refs/heads/${meta.branch}`)) throw new Error("worker HEAD does not match its branch");
-    const targetSha = await assertTarget(meta.repo, branch);
+    const current = await assertTarget(meta.repo, branch);
+    const targetSha = landed?.sha ?? current;
+    if (landed) await git(meta.repo, ["merge-base", "--is-ancestor", landed.sha, current]);
     // Attribution base: the worker's own commits, not the target's (see reviewDiffBase).
-    const diffBase = await reviewDiffBase(meta.worktree, meta.baseRef, targetSha);
+    const diffBase = await reviewDiffBase(meta.worktree, meta.baseRef, landed?.target ?? targetSha);
     const changedFiles = await checkChanges(meta, diffBase);
     const validationChanges = await existingValidationChanges(meta.repo, diffBase, workerSha, meta.spec.validation_paths);
     const tmpRoot = this.options.tmpDir ?? tmpdir();
@@ -226,7 +232,7 @@ export class IntegrationGate {
       await git(meta.repo, ["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", candidate, targetSha]);
       added = true;
       // Git creates the exact merged tree, isolated from both user worktrees.
-      await git(candidate, ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "merge", "--no-ff", "--no-commit", workerSha]);
+      if (!landed) await git(candidate, ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "merge", "--no-ff", "--no-commit", workerSha]);
       const candidateTree = await git(candidate, ["write-tree"]);
       // Seal the candidate for clean-tree checks; this detached commit is never integrated.
       if (existsSync(resolve(candidate, await git(candidate, ["rev-parse", "--git-path", "MERGE_HEAD"])))) {
@@ -285,7 +291,7 @@ export class IntegrationGate {
         : !clean ? (legacySingle ? "acceptance command modified the candidate worktree" : "verification modified the candidate worktree")
         : !intact ? "acceptance files changed in candidate" : undefined;
       const passed = failure === undefined;
-      if (workerSha !== await resolveRef(meta.worktree, "HEAD") || targetSha !== await assertTarget(meta.repo, branch)
+      if (workerSha !== await resolveRef(meta.worktree, "HEAD") || current !== await assertTarget(meta.repo, branch)
         || !(await isWorktreeClean(meta.worktree))) throw new Error("worker or target changed during verification");
       await checkChanges(meta, diffBase);
       if (contractHash !== reviewContractHash(meta)) throw new Error("task contract changed during verification");
@@ -341,6 +347,7 @@ export class IntegrationGate {
         });
       }
       return { id, epoch: this.epoch, workerSha, targetSha, targetBranch: branch, candidateTree,
+        ...(landed ? { landedSha: landed.sha, attributionTarget: landed.target } : {}),
         command: aggregateCommand(validators), validators: validatorResults, verifiedAt: Date.now(),
         passed, failure, changedFiles, existingValidationChanges: validationChanges,
         reviewContractHash: contractHash, ...(evidence ? { evidence } : {}),
@@ -366,11 +373,16 @@ export class IntegrationGate {
     const currentTarget = await assertTarget(meta.repo, branch);
     // Same attribution base as verification: a worker branch that merged the
     // target must not be re-judged against the target's own commits.
-    await checkChanges(meta, await reviewDiffBase(meta.worktree, meta.baseRef, currentTarget));
+    if (proof.landedSha && !integrated && requireReview) throw new Error("landed proof cannot authorize a new merge");
+    await checkChanges(meta, await reviewDiffBase(meta.worktree, meta.baseRef, proof.attributionTarget ?? proof.targetSha));
     if (proof.evidence && this.options.dataDir) await assertEvidenceIntact(this.options.dataDir, proof.evidence);
     if (integrated) {
       const mergedSha = meta.integration?.mergedSha;
       if (!mergedSha) throw new Error("integration record is missing; merge the worker branch first");
+      if ((proof.landedSha && proof.landedSha !== mergedSha)
+        || await git(meta.repo, ["rev-parse", "--verify", mergedSha + "^{tree}"]) !== proof.candidateTree) {
+        throw new Error("integrated tree differs from verified candidate");
+      }
       // Later merges into the same target move HEAD, so requiring an exact match
       // would permanently block finishing an earlier session (merge A, merge B,
       // then finish A). The recorded merge commit must still be in the target's
@@ -382,6 +394,8 @@ export class IntegrationGate {
           throw new Error("target changed since verification; run pi_verify again");
         }
       }
+    } else if (proof.landedSha) {
+      await git(meta.repo, ["merge-base", "--is-ancestor", proof.landedSha, currentTarget]);
     } else if (currentTarget !== proof.targetSha) {
       throw new Error("target changed since verification; run pi_verify again");
     }

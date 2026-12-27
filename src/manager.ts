@@ -25,6 +25,7 @@ import { applySecretPolicy } from "./secrets.js";
 import { evidenceDir, listEvidenceBundles, pruneEvidence, readEvidenceManifest, verifyEvidenceBundle } from "./evidence.js";
 import { DockerSandbox, WORKER_EXTENSION, WORKER_SESSION_DIR, buildWorkerDockerPrefix } from "./sandbox.js";
 import { AcpClient } from "./runner-acp.js";
+import { checkedPr, observeLanding, type TrackedPr } from "./remote-delivery.js";
 import { GhClient, createGhRunner } from "./gh.js";
 import type { WorkerTransport } from "./runner.js";
 import {
@@ -162,7 +163,7 @@ export interface SessionMeta {
   sandbox?: { kind: "worktree" | "docker"; image?: string; imageDigest?: string; network?: "bridge" | "none" };
   runner?: { kind: "pi" | "acp"; command?: string[] };
   /** Pull request created by pi_pr (idempotently reused by later calls). */
-  pr?: { number: number; url: string; state?: string };
+  pr?: TrackedPr;
   blockedBy?: string[];
   /** Characters Codex sent to this worker through the daemon (lower bound on orchestrator output). */
   orchestratorChars?: number;
@@ -323,6 +324,7 @@ export class Coordinator {
     this.audit = new AuditLog({ dir: join(config.dataDir, "audit"), maxBytes: config.auditMaxMb * 1024 * 1024 });
     this.gh = new GhClient(createGhRunner(config.ghBin), () => {
       const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.GH_REPO;
       if (!config.ghAllowEnvToken) delete env.GH_TOKEN;
       if (config.ghToken) env.GH_TOKEN = config.ghToken;
       return env;
@@ -2592,24 +2594,32 @@ export class Coordinator {
     try { return await fn(); } finally { this.busyRepos.delete(rt.repoIdentity); }
   }
 
-  async verify(id: string, into?: string, timeoutMs = 600_000): Promise<Verification> {
+  async verify(id: string, into?: string, timeoutMs = 600_000, verifyLanded = false): Promise<Verification> {
     const rt = this.get(id);
     this.assertUnfinished(rt);
     this.assertSandboxMatches(rt.meta);
     return this.withRepoGuard(rt, async () => {
       await rt.client.refreshStreaming();
       if (rt.client.isStreaming || rt.meta.pendingQuestions.length) throw new Error("settle the worker and its questions before verification");
+      const prior = rt.meta.verification;
+      const branch = into ?? await currentBranch(rt.meta.repo);
+      if (verifyLanded && (!prior || prior.targetBranch !== branch || prior.workerSha !== await resolveRef(rt.meta.worktree, "HEAD"))) {
+        throw new Error("landed verification requires the original PR, worker and target");
+      }
+      const landed = verifyLanded && prior ? await observeLanding(this.gh, rt.meta, prior)
+        .finally(() => this.scheduleSave()) : undefined;
+      if (!verifyLanded && rt.meta.pr?.state === "MERGED") throw new Error("use pi_verify landed=true for merged PR");
       rt.meta.verification = undefined;
       rt.meta.integration = undefined;
       rt.meta.candidateReview = undefined;
-      const proof = await this.integrationGate.verify(rt.meta, into ?? await currentBranch(rt.meta.repo),
+      const proof = await this.integrationGate.verify(rt.meta, branch,
         (cwd, command, validatorTimeout, env) => {
           const effectiveTimeout = validatorTimeout ?? timeoutMs;
           return this.sandbox
             ? this.sandbox.run(cwd, command, effectiveTimeout, env, rt.meta.repo)
             : runCommand(command, cwd, effectiveTimeout, false, env);
         },
-        timeoutMs);
+        timeoutMs, landed);
       // Audit before the proof becomes usable: `pi_merge` only re-checks the
       // recorded verification (assertCurrent), so writing it first would let a
       // failed audit append still leave a mergeable "passed" candidate behind.
@@ -2669,20 +2679,28 @@ export class Coordinator {
       await this.integrationGate.assertCurrent(rt.meta, base);
       await pushBranch(rt.meta.repo, this.config.ghRemote, rt.meta.branch);
       const existing = await this.gh.findPr(rt.meta.repo, rt.meta.branch);
+      const evidence = this.renderPrBody(rt, proof);
+      const binding = { base, head: proof.workerSha, verificationId: proof.id, targetSha: proof.targetSha };
       if (existing) {
-        rt.meta.pr = { number: existing.number, url: existing.url, ...(existing.state ? { state: existing.state } : {}) };
+        const view = await checkedPr(this.gh, rt.meta.repo, existing, rt.meta.branch, proof);
+        if (view.state !== "OPEN" || view.body === undefined) throw new Error("open PR and readable body required");
+        await this.gh.updateEvidence(rt.meta.repo, existing.number, view.body, evidence);
+        rt.meta.pr = { ...existing, ...binding };
         this.scheduleSave();
         await this.auditStrict("orchestrator", "pr", id, { number: existing.number, reused: true });
         return { created: false, pr: rt.meta.pr };
       }
       const title = (opts.title ?? `pi-coffee: ${rt.meta.spec?.goal ?? rt.meta.name}`).slice(0, 200);
-      const body = opts.body ?? this.renderPrBody(rt, proof);
+      const body = [opts.body, evidence].filter(Boolean).join("\n\n");
       const label = opts.label ?? this.config.prLabel;
       const pr = await this.gh.createPr(rt.meta.repo, {
         base, head: rt.meta.branch, title, body, ...(label ? { label } : {}),
       });
       if (label) await this.gh.addLabel(rt.meta.repo, pr.number, label);
-      rt.meta.pr = { number: pr.number, url: pr.url };
+      const view = await checkedPr(this.gh, rt.meta.repo, pr, rt.meta.branch, proof);
+      if (view.state !== "OPEN" || view.body === undefined) throw new Error("expected a readable open PR");
+      await this.gh.updateEvidence(rt.meta.repo, pr.number, view.body, evidence);
+      rt.meta.pr = { number: pr.number, url: pr.url, ...binding };
       this.scheduleSave();
       await this.auditStrict("orchestrator", "pr", id, { number: pr.number, created: true, base });
       return { created: true, pr: rt.meta.pr };
@@ -2691,6 +2709,7 @@ export class Coordinator {
 
   private renderPrBody(rt: Runtime, proof: Verification): string {
     const lines = [
+      "<!-- pi-coffee:begin -->",
       "## pi-coffee verification evidence",
       `- Session: ${rt.meta.id} (${rt.meta.spec?.goal ?? rt.meta.name})`,
       `- Verification: ${proof.id}`,
@@ -2702,35 +2721,29 @@ export class Coordinator {
       `- Changed files: ${proof.changedFiles.length}`,
       "",
       "Generated by pi-coffee; merge only through the review/verification gate.",
+      "<!-- pi-coffee:end -->",
     ];
     return lines.join("\n");
   }
 
-  /**
-   * Adopt a merged merge-queue PR as this session's integration record.
-   *
-   * `pi_merge mode=merge-queue` deliberately writes nothing local (the merge has
-   * not happened yet), but finishing a code-changing session requires an
-   * integration record. Without this reconciliation a merge-queue session could
-   * never be finished, and the README's "re-verify and finish" advice failed.
-   * This only records what GitHub reports: the PR must be MERGED and expose a
-   * merge commit, and `assertCurrent` then still proves that commit is in the
-   * target branch's history.
-   */
   private async reconcileMergeQueueIntegration(rt: Runtime): Promise<void> {
-    if (rt.meta.integration || !rt.meta.pr || !rt.meta.verification) return;
-    const proof = rt.meta.verification;
-    const viewed = await this.gh.viewPr(rt.meta.repo, rt.meta.pr.number).catch(() => undefined);
-    if (!viewed || String(viewed.state ?? "").toUpperCase() !== "MERGED" || !viewed.mergeCommit) return;
-    rt.meta.integration = {
-      workerSha: proof.workerSha,
-      targetBranch: proof.targetBranch,
-      previousTargetSha: proof.targetSha,
-      mergedSha: viewed.mergeCommit,
-      candidateTree: proof.candidateTree,
-      integratedAt: Date.now(),
+    const meta = rt.meta;
+    const proof = meta.verification;
+    if (meta.integration || !meta.pr || !proof) return;
+    if (!proof.landedSha && meta.pr.verificationId !== proof.id) throw new Error("PR proof changed; verify the landed commit");
+    const landing = await observeLanding(this.gh, meta, proof).finally(() => this.scheduleSave());
+    if (proof.candidateTree !== landing.tree || (proof.landedSha && proof.landedSha !== landing.sha)) {
+      throw new Error("merged tree differs from candidate; run pi_verify landed=true, review and finish again");
+    }
+    const integration = {
+      workerSha: proof.workerSha, targetBranch: proof.targetBranch,
+      previousTargetSha: landing.target, mergedSha: landing.sha, candidateTree: landing.tree, integratedAt: Date.now(),
     };
-    rt.meta.pr = { ...rt.meta.pr, state: viewed.state };
+    await this.integrationGate.assertCurrent({ ...meta, integration }, proof.targetBranch, true);
+    await this.auditStrict("orchestrator", "remote_integration", meta.id,
+      { mergedSha: landing.sha, verificationId: proof.id, tree: landing.tree });
+    landing.receipt.status = "verified";
+    meta.integration = integration;
     this.scheduleSave();
   }
 
@@ -2747,22 +2760,15 @@ export class Coordinator {
       const base = into ?? proof.targetBranch;
       await this.integrationGate.assertCurrent(rt.meta, base);
       await pushBranch(rt.meta.repo, this.config.ghRemote, rt.meta.branch);
-      if (!rt.meta.pr) {
-        const existing = await this.gh.findPr(rt.meta.repo, rt.meta.branch);
-        if (!existing) throw new Error("create a pull request first with pi_pr");
-        rt.meta.pr = { number: existing.number, url: existing.url, ...(existing.state ? { state: existing.state } : {}) };
+      if (!rt.meta.pr || rt.meta.pr.verificationId !== proof.id || rt.meta.pr.base !== base) {
+        throw new Error("create or refresh the verified pull request first with pi_pr");
       }
-      const viewed = await this.gh.viewPr(rt.meta.repo, rt.meta.pr.number);
-      if (viewed.state && viewed.state.toUpperCase() !== "OPEN") {
-        throw new Error(`pull request ${viewed.number} is ${viewed.state}; only an open PR can be queued`);
-      }
-      if (!viewed.headRefOid || viewed.headRefOid !== proof.workerSha) {
-        throw new Error(`pull request head ${viewed.headRefOid ?? "unknown"} does not match verified worker ${proof.workerSha}; push and re-verify first`);
-      }
+      const viewed = await checkedPr(this.gh, rt.meta.repo, rt.meta.pr, rt.meta.branch, proof);
+      if (viewed.state !== "OPEN") throw new Error("only an open PR can be queued");
       await this.auditStrict("orchestrator", "merge_queue", id, { number: rt.meta.pr.number, base, phase: "starting" });
       // Merge method is repository policy (merge-queue rules): a repo that only
       // allows merge commits rejects --squash.
-      await this.gh.queueMerge(rt.meta.repo, rt.meta.pr.number, this.config.prMergeMethod);
+      await this.gh.queueMerge(rt.meta.repo, rt.meta.pr.number, this.config.prMergeMethod, proof.workerSha);
       this.scheduleSave();
       await this.auditBestEffort("orchestrator", "merge_queue_complete", id, { number: rt.meta.pr.number, base });
       return { ok: true, queued: true, pr: rt.meta.pr, note: "merge queue accepted the PR; verify the merged commit before recording success" };
