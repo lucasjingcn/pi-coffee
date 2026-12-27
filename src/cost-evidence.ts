@@ -123,14 +123,33 @@ export function summarizeCostEvidence(input: CostEvidenceInput) {
   const selectedSet = new Set(selectedIds);
   const unknown_session_ids = selectedIds.filter((id) => !byId.has(id));
   const sessions = selectedIds.flatMap((id) => byId.has(id) ? [byId.get(id)!] : []);
+  const sources: Record<string, number> = {};
+  const priced = sessions.map(session => {
+    const pricing = workerPricing(session);
+    sources[pricing.source] = (sources[pricing.source] ?? 0) + 1;
+    const { costSource: _source, costReference: _ref, ...visible } = session;
+    return {
+      ...visible,
+      rawCost: validAmount(session.cost) ? session.cost : null,
+      cost: pricing.amount ?? undefined,
+      costSource: pricing.source,
+      ...(pricing.reference === undefined ? {} : { costReference: pricing.reference }),
+    };
+  });
+  const report = aggregate(input, priced, selectedIds, selectedSet, unknown_session_ids);
+  return { ...report, worker: { ...report.worker, sources } };
+}
+
+function aggregate(
+  input: CostEvidenceInput,
+  sessions: (Omit<CostSession, "costSource"> & { costSource: WorkerCostSource; rawCost: number | null })[],
+  selectedIds: string[], selectedSet: Set<string>, unknown_session_ids: string[],
+) {
   const workerCurrency = nonempty(input.worker_currency ?? "USD", "worker_currency").trim().toUpperCase();
-  const pricedSessions = sessions.map((session) => ({ session, pricing: workerPricing(session) }));
-  const missingWorkerIds = pricedSessions.filter(({ pricing }) => pricing.amount === null).map(({ session }) => session.id);
-  const workerSubtotal = pricedSessions.reduce((sum, { pricing }) => sum + (pricing.amount ?? 0), 0);
+  const missingWorkerIds = sessions.filter((session) => !validAmount(session.cost)).map((session) => session.id);
+  const workerSubtotal = sessions.reduce((sum, session) => sum + (validAmount(session.cost) ? session.cost : 0), 0);
   if (!Number.isFinite(workerSubtotal)) throw new Error("Worker cost total exceeds the finite numeric range");
   const workerComplete = missingWorkerIds.length === 0 && unknown_session_ids.length === 0;
-  const workerSources: Record<string, number> = {};
-  for (const { pricing } of pricedSessions) workerSources[pricing.source] = (workerSources[pricing.source] ?? 0) + 1;
 
   const records: OrchestratorCostRecord[] = [];
   const excludedRecordIds: string[] = [];
@@ -168,7 +187,7 @@ export function summarizeCostEvidence(input: CostEvidenceInput) {
   const combinedTotal = combinedComplete ? workerSubtotal + (orchestratorTotal ?? 0) : null;
   if (combinedTotal !== null && !Number.isFinite(combinedTotal)) throw new Error("Combined cost total exceeds the finite numeric range");
   const tokenFields = ["input", "output", "cacheRead", "cacheWrite", "total"] as const;
-  const usage = Object.fromEntries(tokenFields.map((field) => {
+  const tokenActivity = Object.fromEntries(tokenFields.map((field) => {
     const missing_session_ids = sessions.filter((session) => !validAmount(session.tokens?.[field])).map((session) => session.id);
     const known_subtotal = sessions.reduce((sum, session) => sum + (validAmount(session.tokens?.[field]) ? session.tokens![field]! : 0), 0);
     return [field, { known_subtotal, complete: missing_session_ids.length === 0 && unknown_session_ids.length === 0, missing_session_ids }];
@@ -176,33 +195,14 @@ export function summarizeCostEvidence(input: CostEvidenceInput) {
   return {
     selected_session_ids: selectedIds,
     unknown_session_ids,
-    sessions: pricedSessions.map(({ session, pricing }) => {
-      const {
-        controlKeyHash: _controlKeyHash,
-        scopeKeyHash: _scopeKeyHash,
-        costSource: _costSource,
-        costReference: _costReference,
-        ...visible
-      } = session;
-      return {
-        ...visible,
-        cost: pricing.amount,
-        rawCost: session.cost ?? null,
-        costSource: pricing.source,
-        ...(pricing.reference === undefined ? {} : { costReference: pricing.reference }),
-      };
+    sessions: sessions.map((session) => {
+      const { controlKeyHash: _controlKeyHash, scopeKeyHash: _scopeKeyHash, ...visible } = session;
+      return { ...visible, cost: validAmount(session.cost) ? session.cost : null };
     }),
-    worker: {
-      currency: workerCurrency,
-      total: workerComplete ? workerSubtotal : null,
-      known_subtotal: workerSubtotal,
-      complete: workerComplete,
-      missing_session_ids: missingWorkerIds,
-      sources: workerSources,
-    },
+    worker: { currency: workerCurrency, total: workerComplete ? workerSubtotal : null, known_subtotal: workerSubtotal, complete: workerComplete, missing_session_ids: missingWorkerIds },
     orchestrator: { currency: orchestratorCurrency, total: orchestratorTotal, known_subtotals: { ...currencyTotals }, complete: orchestratorComplete, missing_session_ids: missingOrchestratorIds, excluded_record_ids: excludedRecordIds, sources: [...new Set(records.map((record) => record.source))], records },
     combined: { currency: combinedComplete ? workerCurrency : null, total: combinedTotal, complete: combinedComplete, reasons },
-    activity: { tokens: usage },
+    activity: { tokens: tokenActivity },
     note: "Costs include all selected worker outcomes and archived sessions. Manual, estimated and provider records retain their provenance. Coverage proves only which sessions records describe, not that every orchestrator turn was recorded. Token activity and partial cost evidence do not establish savings.",
   };
 }
