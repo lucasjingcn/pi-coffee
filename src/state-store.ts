@@ -4,6 +4,7 @@ import { HANDOFF_KINDS, type Outcome, type SessionMeta, type SessionStatus } fro
 import { validateCostRecord, type OrchestratorCostRecord } from "./cost-evidence.js";
 import { WORKSTREAM_PURPOSES, type DelegationSpec } from "./types.js";
 import { validateReviewSpec, validateCandidateReview, type CandidateReviewInput } from "./candidate-review.js";
+import { validateHistoryProof, type HistoryProof } from "./history-proof.js";
 import { logLine } from "./log.js";
 
 /** Validated, in-memory view of the persisted coordinator state. */
@@ -79,6 +80,16 @@ export function validateSnapshot(raw: unknown, file: string): StateSnapshot {
   const orchestratorCosts = optionalArray(raw.orchestratorCosts, file, "orchestratorCosts", (entry, index) => {
     try { return validateCostRecord(entry); } catch { fail(file, `orchestratorCosts[${index}] is invalid`); }
   });
+  const workerRecords = new Set<string>();
+  const sessionIds = new Set<string>();
+  for (const entry of history) {
+    if (sessionIds.has(entry.id)) fail(file, "duplicate history session");
+    sessionIds.add(entry.id);
+    if (entry.costRecordId) {
+      if (workerRecords.has(entry.costRecordId)) fail(file, "duplicate worker price record");
+      workerRecords.add(entry.costRecordId);
+    }
+  }
   const costIds = new Set<string>();
   for (const record of orchestratorCosts) {
     if (costIds.has(record.id)) fail(file, "duplicate orchestrator cost id");
@@ -278,6 +289,36 @@ function validateHistoryEntry(entry: unknown, index: number, file: string): Sess
       fail(file, `${at}.sandbox is invalid`);
     }
   }
+  const nonempty = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+  const sha = (v: unknown) => typeof v === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
+  if (entry.historyProof !== undefined) {
+    if (!isRecord(entry.reclaimed) || !Array.isArray(entry.reclaimed.fields) || !entry.reclaimed.fields.includes("slimmed")
+        || entry.verification || entry.reviewAcceptance || entry.integration || entry.candidateReview || !["stopped","error"].includes(String(status))) {
+      fail(file, at + ".historyProof conflicts with live proof");
+    }
+    try { validateHistoryProof(entry.historyProof as HistoryProof); } catch { fail(file, at + ".historyProof is invalid"); }
+  }
+  if ((entry.costSource !== undefined && !["reported","manual","estimate","provider"].some(s => s === entry.costSource))
+    || ((entry.costReference !== undefined || (entry.costSource !== undefined && entry.costSource !== "reported")) && !entry.costRecordId)
+    || (entry.cost === 0 && entry.costSource === "estimate")
+    || (entry.costReference !== undefined && !nonempty(entry.costReference))
+    || (entry.costRecordId !== undefined && (!nonempty(entry.costRecordId) || !nonempty(entry.costReference)
+      || !outcome || status !== "stopped" || typeof entry.cost !== "number" || entry.cost < 0 || !Number.isFinite(entry.cost)
+      || !["manual","estimate","provider"].some(s => s === entry.costSource)))) fail(file, at + ".worker price is invalid");
+  if (entry.pr !== undefined) {
+    const pr = entry.pr;
+    if (!isRecord(pr) || !Number.isSafeInteger(pr.number) || !nonempty(pr.url)
+        || (pr.head !== undefined && (!sha(pr.head) || !sha(pr.targetSha) || !nonempty(pr.base) || !nonempty(pr.verificationId)))) {
+      fail(file, at + ".pr is invalid");
+    }
+    const receipt = pr.receipt;
+    if (receipt !== undefined && (!isRecord(receipt) || !sha(receipt.mergedSha)
+      || !Number.isFinite(receipt.observedAt) || !["waiting_for_sync","pending_checks","pending_verification","verified"].includes(String(receipt.status))
+      || (receipt.status !== "waiting_for_sync" && !sha(receipt.tree))
+      || (receipt.checks !== undefined && (!Array.isArray(receipt.checks) || !receipt.checks.every(nonempty))))) {
+      fail(file, at + ".pr.receipt is invalid");
+    }
+  }
   if (entry.spec !== undefined) {
     const spec = entry.spec;
     if (!isRecord(spec)) fail(file, `${at}.spec must be an object`);
@@ -309,6 +350,8 @@ function validateHistoryEntry(entry: unknown, index: number, file: string): Sess
       || typeof proof.result.timedOut !== "boolean" || !(proof.result.code === null || Number.isInteger(proof.result.code))) {
       fail(file, `${at}.verification is invalid`);
     }
+    if (proof.landedSha !== undefined && (!sha(proof.landedSha) || proof.targetSha !== proof.landedSha
+      || !sha(proof.attributionTarget))) fail(file, at + ".landedSha is invalid");
     if (proof.evidence !== undefined) {
       const evidence = proof.evidence;
       if (!isRecord(evidence) || typeof evidence.dir !== "string"

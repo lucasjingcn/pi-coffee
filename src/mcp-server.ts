@@ -1,5 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash, randomBytes } from "node:crypto";
+import { workerPricing } from "./cost-evidence.js";
+import { proofState } from "./history-proof.js";
 import { z } from "zod";
 import type { Coordinator, SessionMeta } from "./manager.js";
 import type { DelegationSpec } from "./types.js";
@@ -35,7 +37,9 @@ function compactMeta(m: SessionMeta) {
     model: m.model,
     provider: m.provider,
     thinking: m.thinking,
-    cost: m.cost,
+    cost: workerPricing(m).amount,
+    cost_source: workerPricing(m).source,
+    proof_status: proofState(m).status,
     context: m.context,
     turns: m.turns ?? 0,
     statsAt: m.statsAt ?? null,
@@ -50,6 +54,7 @@ function compactMeta(m: SessionMeta) {
     extension: m.extension ?? false,
     reclaimed: m.reclaimed ?? null,
     acceptance: m.acceptance ?? null,
+    history_proof: m.historyProof ?? null,
     verification: m.verification ?? null,
     reviewAcceptance: m.reviewAcceptance ?? null,
     candidateReview: m.candidateReview ?? null,
@@ -86,7 +91,9 @@ export function summaryMeta(m: SessionMeta) {
     control_required: m.controlKeyHash !== undefined,
     turns: m.turns ?? 0,
     statsAt: m.statsAt ?? null,
-    cost: m.cost,
+    cost: workerPricing(m).amount,
+    cost_source: workerPricing(m).source,
+    proof_status: proofState(m).status,
     output_tokens: m.tokens?.output ?? 0,
     instructions_sent: m.instructionsSent ?? 0,
     verified: m.verification?.passed ?? false,
@@ -135,6 +142,8 @@ export function summaryReport(report: Record<string, unknown>, detail: Detail = 
       worker: worker && {
         currency: worker.currency,
         total: worker.total,
+        known_subtotal: worker.known_subtotal,
+        sources: worker.sources,
         complete: worker.complete,
         missing_session_ids: worker.missing_session_ids,
       },
@@ -621,14 +630,14 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
 
   server.registerTool("pi_record_cost", {
     title: "Record orchestrator cost evidence",
-    description: "Register a sourced orchestrator cost for explicit sessions. Use a stable record id; identical repeats are idempotent and conflicting repeats fail. Never invent missing usage or savings.",
+    description: "Register a sourced orchestrator cost, or kind=worker for a final USD price on one finished session. Use a stable record id; identical repeats are idempotent and conflicting repeats fail. Never invent missing usage or savings.",
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: true },
-    inputSchema: { id: z.string().min(1), amount: z.number().finite().nonnegative(), currency: z.string().regex(/^[A-Z]{3}$/),
+    inputSchema: { kind: z.enum(["orchestrator","worker"]).optional(), id: z.string().min(1), amount: z.number().finite().nonnegative(), currency: z.string().regex(/^[A-Z]{3}$/),
       source: z.enum(["manual", "estimate", "provider"]), reference: z.string().min(1), session_ids: z.array(z.string()).min(1),
       control_keys: z.record(z.string(), z.string()).optional() },
-  }, async ({ control_keys, ...record }) => {
+  }, async ({ control_keys, kind, ...record }) => {
     for (const id of record.session_ids) coord.assertControl(id, control_keys?.[id]);
-    return json(coord.recordCost(record));
+    return json(kind === "worker" ? await coord.priceWorker(record) : coord.recordCost(record));
   });
 
   server.registerTool(

@@ -13,7 +13,8 @@ import { captureWorkerProcess, stopOwnedWorker, type WorkerProcessIdentity } fro
 import { ControlVault } from "./control-vault.js";
 import { StateStore } from "./state-store.js";
 import { acceptanceHashes, checkChanges, IntegrationGate, normalizedScope, reviewDiffBase, type Verification, type IntegrationRecord } from "./integration.js";
-import { summarizeCostEvidence, validateCostRecord, type OrchestratorCostRecord } from "./cost-evidence.js";
+import { captureProof, proofState, type HistoryProof } from "./history-proof.js";
+import { workerPricing, type CostSource, summarizeCostEvidence, validateCostRecord, type OrchestratorCostRecord } from "./cost-evidence.js";
 import { PiRpcClient } from "./rpc-client.js";
 import { prepareWorkerAgentDir } from "./worker-agent-dir.js";
 import type { DelegationSpec, PiEvent, UiRequest, UiResponse } from "./types.js";
@@ -128,6 +129,10 @@ export interface SessionMeta {
   lastText?: string;
   lastEntryId?: string;
   cost?: number;
+  costSource?: CostSource;
+  costReference?: string;
+  costRecordId?: string;
+  historyProof?: HistoryProof;
   tokens?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
   context?: { tokens: number | null; contextWindow: number; percent: number | null };
   provider?: string;
@@ -685,7 +690,8 @@ export class Coordinator {
     this.logWorkerEvent(meta.id, "finish", {
       outcome,
       turns: typeof meta.turns === "number" ? meta.turns : null,
-      cost: typeof meta.cost === "number" ? meta.cost : null,
+      cost: workerPricing(meta).amount,
+      cost_source: workerPricing(meta).source,
       guard_blocks: counts?.guard_blocks ?? null,
       tool_errors: counts?.tool_errors ?? null,
       dirty,
@@ -842,6 +848,7 @@ export class Coordinator {
     if (days <= 0) return false;
     const reference = meta.lastActivity ?? meta.createdAt;
     if (now - reference <= days * 86_400_000) return false;
+    const facts = captureProof(meta);
     let trimmed = false;
     for (const field of ["lastText", "lastEntryId", "context", "acceptance", "verification",
       "integration", "candidateReview", "reviewAcceptance", "handoff", "workerProcess",
@@ -856,6 +863,7 @@ export class Coordinator {
       trimmed = true;
     }
     if (!trimmed) return false;
+    if (!meta.reclaimed?.fields.includes("slimmed")) meta.historyProof = facts;
     meta.reclaimed = this.reclaimedMarker(meta, true, ["slimmed"]);
     return true;
   }
@@ -2128,7 +2136,10 @@ export class Coordinator {
 
       if (includeCost) {
         const stats = await rt.client.getSessionStats();
-        rt.meta.cost = stats.cost;
+        if (!rt.meta.costRecordId) {
+          rt.meta.cost = stats.cost;
+          rt.meta.costSource = "reported";
+        }
         rt.meta.tokens = stats.tokens;
         rt.meta.context = stats.contextUsage;
         rt.meta.turns = stats.assistantMessages ?? rt.meta.turns;
@@ -2352,7 +2363,7 @@ export class Coordinator {
   /** Reject dependency graphs with cycles (including cycles already recorded in history). */
   private assertDependencyGraphAcyclic(): void {
     const graph = new Map<string, string[]>();
-    for (const meta of this.knownSessions()) graph.set(meta.id, meta.blockedBy ?? []);
+    for (const meta of this.mergedHistory()) graph.set(meta.id, meta.blockedBy ?? []);
     const visiting = new Set<string>();
     const done = new Set<string>();
     const visit = (id: string, path: string[]): void => {
@@ -2371,7 +2382,13 @@ export class Coordinator {
 
   private dependencySatisfied(meta: SessionMeta): { satisfied: boolean; failed: boolean; label: string } {
     const label = `${meta.id} (${meta.outcome ?? meta.status})`;
-    if (meta.integration) return { satisfied: true, failed: false, label };
+    const facts = proofState(meta);
+    if (facts.status === "unknown") return { satisfied: false, failed: true,
+      label: label + " (historical proof unavailable; verify a fresh candidate before depending on it)" };
+    if (facts.status === "expired" && meta.outcome && FINISHED_OUTCOMES.has(meta.outcome)
+      && facts.kind === "passed" && (!facts.reviewRequired || facts.reviewed)
+      && (facts.mergedSha || !facts.changed)) return { satisfied: true, failed: false, label };
+    if (meta.integration && (!meta.verification || facts.mergedSha)) return { satisfied: true, failed: false, label };
     if (meta.outcome === "abandoned" || meta.status === "error") return { satisfied: false, failed: true, label };
     if (meta.outcome !== undefined && meta.verification?.passed && !meta.verification.codeChanged) {
       return { satisfied: true, failed: false, label };
@@ -2387,7 +2404,7 @@ export class Coordinator {
   private assertDependenciesSatisfied(ids: string[]): void {
     if (ids.length > 32) throw new Error("blocked_by accepts at most 32 session ids");
     this.assertDependencyGraphAcyclic();
-    const known = new Map(this.knownSessions().map((meta) => [meta.id, meta] as const));
+    const known = new Map(this.mergedHistory().map((meta) => [meta.id, meta] as const));
     const unknown = ids.filter((id) => !known.has(id));
     if (unknown.length) throw new Error(`unknown dependency: ${unknown.join(", ")}`);
     const results = ids.map((id) => ({ ...this.dependencySatisfied(known.get(id)!), id }));
@@ -2609,9 +2626,11 @@ export class Coordinator {
       const landed = verifyLanded && prior ? await observeLanding(this.gh, rt.meta, prior)
         .finally(() => this.scheduleSave()) : undefined;
       if (!verifyLanded && rt.meta.pr?.state === "MERGED") throw new Error("use pi_verify landed=true for merged PR");
-      rt.meta.verification = undefined;
+      // Keep the original binding retryable if the landed run throws before writing a proof.
+      rt.meta.verification = landed && prior ? { ...prior, passed: false } : undefined;
       rt.meta.integration = undefined;
       rt.meta.candidateReview = undefined;
+      this.scheduleSave();
       const proof = await this.integrationGate.verify(rt.meta, branch,
         (cwd, command, validatorTimeout, env) => {
           const effectiveTimeout = validatorTimeout ?? timeoutMs;
@@ -2759,7 +2778,6 @@ export class Coordinator {
       }
       const base = into ?? proof.targetBranch;
       await this.integrationGate.assertCurrent(rt.meta, base);
-      await pushBranch(rt.meta.repo, this.config.ghRemote, rt.meta.branch);
       if (!rt.meta.pr || rt.meta.pr.verificationId !== proof.id || rt.meta.pr.base !== base) {
         throw new Error("create or refresh the verified pull request first with pi_pr");
       }
@@ -3304,15 +3322,17 @@ export class Coordinator {
     const inconsistentOutcomes: { id: string; reasons: string[] }[] = [];
     const tasks = all.map((session) => {
       const outcome = session.outcome ?? "unrecorded";
+      const facts = proofState(session);
+      const price = workerPricing(session);
       if (FINISHED_OUTCOMES.has(outcome as Outcome)) {
         const reasons: string[] = [];
-        if (!session.reviewAcceptance && !session.verification?.passed) reasons.push("missing passing verification or read-only acceptance");
-        if (session.reviewAcceptance && session.spec?.purpose !== "review" && session.spec?.purpose !== "investigation") {
+        if (facts.status === "unknown") reasons.push("historical proof unavailable after legacy cleanup");
+        else if (facts.kind !== "read_only" && facts.kind !== "passed") reasons.push("missing passing verification or read-only acceptance");
+        if (facts.kind === "read_only" && session.spec?.purpose !== "review" && session.spec?.purpose !== "investigation") {
           reasons.push("read-only acceptance on non-review workstream");
         }
-        if (session.verification?.codeChanged && !session.integration) reasons.push("missing integration");
-        if (!session.reviewAcceptance && (session.spec?.requirements?.length || session.verification?.existingValidationChanges?.length)
-          && (!session.candidateReview || session.candidateReview.verificationId !== session.verification?.id)) reasons.push("missing candidate review");
+        if (facts.changed && !facts.mergedSha) reasons.push("missing integration");
+        if (facts.kind !== "read_only" && facts.reviewRequired && !facts.reviewed) reasons.push("missing candidate review");
         if (session.status === "starting" || session.status === "working") reasons.push("worker still active");
         if (reasons.length) inconsistentOutcomes.push({ id: session.id, reasons });
       }
@@ -3330,9 +3350,11 @@ export class Coordinator {
         instructions_sent: session.instructionsSent ?? 0,
         note: session.outcomeNote,
         tests_owned_by_codex: session.testsOwnedByCodex ?? null,
-        review_accepted: session.reviewAcceptance !== undefined,
-        candidate_reviewed: !!session.candidateReview && session.candidateReview.verificationId === session.verification?.id,
-        cost: session.cost,
+        review_accepted: facts.kind === "read_only",
+        candidate_reviewed: facts.reviewed,
+        proof: facts,
+        cost: price.amount,
+        cost_source: price.source,
         output_tokens: session.tokens?.output ?? 0,
       };
     });
@@ -3359,6 +3381,32 @@ export class Coordinator {
     };
   }
 
+  /** A sourced final correction is a replacement, never an extra orchestrator charge. */
+  async priceWorker(value: unknown) {
+    const record = validateCostRecord(value);
+    if (record.session_ids.length !== 1 || record.currency !== "USD") throw new Error("worker pricing needs one session and USD");
+    const id = record.session_ids[0];
+    const session = this.snapshot(id);
+    if (!session.outcome || session.status !== "stopped") throw new Error("price only a finished stopped worker");
+    if (record.amount === 0 && record.source === "estimate") throw new Error("a zero price needs a manual or provider reference");
+    const ref = this.scrubSecrets(record.reference, "worker price reference");
+    const recordId = this.scrubSecrets(record.id, "worker price id");
+    const apply = { cost: record.amount, costSource: record.source, costReference: ref, costRecordId: recordId };
+    const existing = this.knownSessions().find(m => m.costRecordId === recordId);
+    if (existing && (existing.id !== id || existing.cost !== record.amount || existing.costSource !== record.source
+      || existing.costReference !== ref)) throw new Error("worker price record conflicts with prior evidence");
+    if (session.costRecordId && session.costRecordId !== recordId) throw new Error("worker already has a final price");
+    if (!existing) {
+      await this.auditStrict("orchestrator", "worker_price", id, { recordId, amount: record.amount, source: record.source });
+      if (this.knownSessions().some(m => m.costRecordId === recordId || (m.id === id && m.costRecordId))) {
+        throw new Error("concurrent pricing update; retry");
+      }
+      for (const meta of this.knownSessions()) if (meta.id === id) Object.assign(meta, apply);
+    }
+    await this.flush();
+    return workerPricing(this.snapshot(id));
+  }
+
   /** Register sourced orchestrator accounting data without inventing missing costs. */
   recordCost(value: unknown): OrchestratorCostRecord {
     const record = validateCostRecord(value);
@@ -3376,7 +3424,8 @@ export class Coordinator {
   }
 
   async metrics(sessionIds?: string[]): Promise<Record<string, unknown>> {
-    await Promise.all([...this.runtimes.values()].map((rt) => this.refreshStats(rt, true)));
+    await Promise.all([...this.runtimes.values()].filter(rt => !sessionIds || sessionIds.includes(rt.meta.id))
+      .map((rt) => this.refreshStats(rt, true)));
     return summarizeCostEvidence({ active: this.list(), history: this.history,
       orchestrator_records: this.orchestratorCosts, session_ids: sessionIds });
   }

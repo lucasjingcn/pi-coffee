@@ -65,3 +65,20 @@ test('MCP status and report use concise defaults and permit explicit full detail
     await server.close();
   }
 });
+
+test("worker price requires the selected capability before registration", async () => {
+  let writes=0;
+  const server=buildServer({assertControl:(id,key)=>{if(id!=="s4"||key!=="own")throw Error("missing control_key");},
+    priceWorker:async r=>{writes++;return r;}});
+  const client=new Client({name:"test",version:"1"});
+  const [a,b]=InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(a),client.connect(b)]);
+    const call=control_keys=>client.callTool({name:"pi_record_cost",arguments:{kind:"worker",id:"bill",amount:0,
+      source:"provider",currency:"USD",reference:"invoice",session_ids:["s4"],control_keys}});
+    assert.equal((await call({})).isError,true);
+    assert.equal(writes,0);
+    assert.ok(!(await call({s4:"own"})).isError);
+    assert.equal(writes,1);
+  } finally { await client.close(); await server.close(); }
+});

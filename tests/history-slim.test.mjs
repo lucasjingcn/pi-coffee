@@ -130,3 +130,63 @@ test("historySlimDays=0 disables slimming while reclamation still compacts", pos
     assert.ok(old.reclaimed?.fields.includes("lastText"), JSON.stringify(old.reclaimed));
   });
 });
+import { StateStore, validateSnapshot } from "../dist/state-store.js";
+
+test("proof survives GC, restart and backup recovery without becoming a live permit", posix, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-history-evidence-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repo = await makeRepo(root);
+  const config = loadConfig({ dataDir: join(root, "data"), workspaceRoot: join(root, "wt"), historySlimDays: 1, autoClean: false });
+  const store = new StateStore(join(config.dataDir, "state.json"));
+  await mkdir(config.dataDir);
+  const worker = bulkEntry("s101", repo, join(root, "gone"), 1);
+  worker.cost = 0;
+  worker.integration.candidateTree = worker.verification.candidateTree;
+  const ro = { ...worker, id:"s102", spec: { purpose:"review", scope:["src"] },
+    verification: undefined, integration: undefined, candidateReview: undefined,
+    reviewAcceptance: { acceptedAt:1, workerSha:sha("a"), note:"confirmed" } };
+  const legacy = { ...ro, id:"s103", reviewAcceptance: undefined, reclaimed:{ fields:["slimmed"], credential:true, at:1 } };
+  const failed = { ...worker, id:"s104", outcome:"abandoned", candidateReview:undefined, integration:undefined,
+    verification:{ ...worker.verification, passed:false } };
+  await writeFile(store.path, JSON.stringify({counter:104, history:[worker,ro,legacy,failed]}));
+  const first = new Coordinator(config);
+  await first.init();
+  const price = {id:"invoice-A", amount:0, currency:"USD", source:"provider", reference:"credit note 1", session_ids:["s101"]};
+  try {
+    assert.equal((await first.report(["s101"])).tasks[0].cost_source, "unpriced");
+    first.assertDependenciesSatisfied(["s101"]);
+    await first.gc();
+    assert.throws(() => first.assertDependenciesSatisfied(["s103"]), /historical proof unavailable/);
+    await assert.rejects(first.priceWorker({...price, source:"estimate"}), /zero price/);
+    await assert.rejects(first.priceWorker({...price, session_ids:["s101","s102"]}), /one session/);
+    await assert.rejects(first.priceWorker({...price, currency:"GBP"}), /USD/);
+    assert.equal((await first.priceWorker(price)).amount, 0);
+    await assert.rejects(first.priceWorker({...price, amount:1}), /conflicts/);
+    await assert.rejects(first.priceWorker({...price, id:"another"}), /final price/);
+  } finally { await first.stopAll(); }
+  const {state} = await store.load();
+  const copy = structuredClone(state);
+  copy.history.find(m=>m.id==="s101").historyProof.mergedSha = "x";
+  assert.throws(() => validateSnapshot(copy, "bad"), /historyProof/);
+  assert.throws(() => validateSnapshot({...state,history:[...state.history,state.history[0]]},"bad"), /duplicate/);
+  await writeFile(store.backupPath, JSON.stringify(state));
+  await writeFile(store.path, JSON.stringify(copy));
+  assert.equal((await store.load()).recoveredFromBackup,true);
+  const next = new Coordinator(config);
+  await next.init();
+  try {
+    next.assertDependenciesSatisfied(["s101"]);
+    assert.equal(next.snapshot("s101").verification, undefined);
+    const report = await next.report();
+    const tasks = Object.fromEntries(report.tasks.map(t=>[t.id,t]));
+    assert.deepEqual(report.inconsistent_outcomes.map(x=>x.id), ["s103"]);
+    assert.equal(tasks.s101.proof.status, "expired");
+    assert.equal(tasks.s101.proof.mergedSha, sha("c"));
+    assert.equal(tasks.s102.review_accepted,true);
+    assert.equal(tasks.s103.proof.status, "unknown");
+    assert.equal(tasks.s104.proof.status, "failed");
+    assert.equal(tasks.s101.cost_source, "provider");
+    assert.deepEqual(await next.priceWorker(price), {amount:0, source:"provider", reference:price.reference});
+    await assert.rejects(next.priceWorker({...price, session_ids:["s102"]}), /conflicts/);
+  } finally { await next.stopAll(); }
+});
