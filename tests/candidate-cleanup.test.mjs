@@ -46,7 +46,11 @@ test("a candidate whose git metadata was pruned is still cleaned up without thro
     // path, so one `git worktree prune` inside it deletes the registration.
     const name = candidate.split("/").pop();
     await rm(join(repo, ".git", "worktrees", name), { recursive: true, force: true });
-    assert.throws(() => git(repo, "worktree", "remove", "--force", candidate), /is not a working tree/);
+    // Git localizes stderr. Prove the registration is gone while the directory
+    // still exists, then exercise the same failed remove on any runner locale.
+    assert.equal(git(repo, "worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith("worktree ")).length, 1);
+    assert.throws(() => git(repo, "worktree", "remove", "--force", candidate), { status: 128 });
+    assert.equal(existsSync(candidate), true);
 
     // The cleanup must not turn a recorded verification result into a bare error,
     // and it must not leak the temporary directory either.
