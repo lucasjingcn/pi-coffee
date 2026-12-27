@@ -373,7 +373,7 @@ export class DockerSandbox {
 
 export const WORKER_WORKSPACE = "/workspace";
 export const WORKER_SESSION_DIR = "/session";
-export const WORKER_EXTENSION = "/opt/pi-coffee-extension.ts";
+export const WORKER_EXTENSION = "/opt/pi-coffee-extension.js";
 
 /** Deterministic container name for one worker session. */
 export function workerContainerName(sessionId: string): string {

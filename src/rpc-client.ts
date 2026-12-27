@@ -145,7 +145,7 @@ export class PiRpcClient extends EventEmitter {
     const prefix = this.opts.spawnPrefix;
     const spawnBin = prefix ? prefix.bin : (isNodeScript ? process.execPath : piBin);
     const spawnArgs = prefix
-      ? [...prefix.args, ...(isNodeScript ? [piBin, ...args] : args)]
+      ? [...prefix.args, ...args]
       : (isNodeScript ? [piBin, ...args] : args);
     const proc = spawn(spawnBin, spawnArgs, {
       cwd: this.opts.cwd,
@@ -192,11 +192,12 @@ export class PiRpcClient extends EventEmitter {
           await this.probeState(deadline - Date.now());
           // pi may accept RPC after falling back to defaults on a configuration
           // read error. That is not a usable worker with the requested contract.
+          if (/Failed to load extension/i.test(this.stderr)) throw new Error("pi extension load failed");
           if (/Invalid settings file/i.test(this.stderr)) throw new Error("pi configuration load failed");
           return;
         } catch (e) {
           lastErr = e;
-          if (/Invalid settings file/i.test(this.stderr)) break;
+          if (/Invalid settings file|Failed to load extension/i.test(this.stderr)) break;
           if (this.exited) break;
           const pause = Math.min(200, deadline - Date.now());
           if (pause > 0) await sleep(pause);
@@ -206,6 +207,7 @@ export class PiRpcClient extends EventEmitter {
       const reason = /Lock file is already being held|ELOCKED/i.test(this.stderr)
         ? "settings_lock_contention"
         : /Invalid settings file/i.test(this.stderr) ? "configuration_load_failed"
+        : /Failed to load extension/i.test(this.stderr) ? "extension_load_failed"
         : this.exited ? "process_exited" : "readiness_timeout";
       // Do not attach raw stderr: extensions can print credentials or prompts.
       throw new Error(`pi rpc did not become ready: ${String(lastErr ?? "process exited")} [reason=${reason}, code=${this.exitCode}, signal=${this.exitSignal}]`);
