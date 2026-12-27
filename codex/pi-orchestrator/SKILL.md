@@ -150,6 +150,22 @@ A passed command proves the covered behavior in its actual environment. Offline 
 health, and Git success do not prove real model output, business completion, or savings. Preserve
 required external checks and identify any remaining credential or authorization dependency.
 
+## Joint delivery and queue receipts
+
+When one demand needs several implementation workers, set `spec.demand_id`, a stable `spec.work_item`
+per component, and share the first worker's `scope_key`. Keep separate control keys. Review each
+worker normally before handing off. Use `pi_batch` with every member's `control_keys` for each action.
+Freeze adoption, reasons, joint requirements and an independent cross-component command via `handoff`.
+Use `partial` only for an exact file subset. Resolve pending items before verification. Inspect the
+combined diff, validator logs and existing checks after `verify`, then `review` the exact verification ID.
+Use authorized local `merge` or `confirm` a synchronized external SHA with its PR number when applicable.
+A receipt closes members as `handed_off`. Do not issue individual success calls or count multiple
+deliveries. Check `status` after an ambiguous result. Cancel an undelivered batch before reworking it.
+
+For an individual queued PR, refresh evidence with `pi_pr` after verification changes. Sync the
+target after landing. A different final tree requires `pi_verify(landed=true)`, fresh review and
+another finish attempt. A missing object or pending CI remains unconfirmed.
+
 ## Coordination protection and its limits
 
 The worker extension blocks `edit`, `write`, and `bash` if coordination fails or required claims
@@ -259,7 +275,7 @@ Use `pi_wait` for a group of workers and `pi_list` for a concise snapshot; reser
 `pi_status(detail=full)` for a specific session whose contract or proof needs inspection.
 Avoid repeated per-worker status calls and repeated full reports while workers are running.
 
-Close each workstream with `pi_finish`: `success_first`, `success_second`, `taken_over`, or `abandoned`.
+Close each individual workstream outside a batch with `pi_finish`: `success_first`, `success_second`, `taken_over`, or `abandoned`.
 It stops the worker and preserves its result and evidence; a finished session cannot receive more
 instructions or writes. A stopped historical session without live acceptance evidence can only be
 closed as `abandoned`, not retroactively called successful or taken over.
@@ -274,6 +290,8 @@ worker changes and the orchestrator's direct implementation, review, integration
 their reasons. Assigned purpose is not proof of code contribution: use the full diff and integration
 evidence. Workstream counts do not measure the proportion of code written or establish savings.
 
+Use `pi_record_cost(kind=worker)` only with a sourced final price for one stopped, finished worker.
+Treat zero after token use as unpriced without explicit provider or manual evidence.
 Use the concise `pi_report` for outcomes and `pi_metrics` for detailed usage and cost coverage.
 Inspect `inconsistent_outcomes` before citing success counts: a recorded outcome without current proof
 is not current acceptance evidence. Include active and historical work, failures, and corrections.

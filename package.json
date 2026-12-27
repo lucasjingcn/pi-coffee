@@ -60,6 +60,7 @@
     "codex/",
     "deploy/",
     "docs/integrations/",
+    "docs/reference/delivery.md",
     "install.sh",
     "run.sh",
     "smoke.sh",

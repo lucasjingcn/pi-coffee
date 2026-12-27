@@ -132,6 +132,7 @@ The full reference — arguments, gates, edge cases — is in
 | `pi_commit` | Stage and commit everything in a worker's worktree. |
 | `pi_verify` | Run the acceptance command or validator chain against the exact candidate and record evidence. |
 | `pi_evidence` | List, read or re-hash the durable evidence bundle written by `pi_verify`. |
+| `pi_batch` | [Verify and deliver one demand](docs/reference/delivery.md) with multiple controlled workers. |
 | `pi_review` | Record per-requirement verdicts and approvals for changed existing tests. |
 | `pi_merge` | Merge only with current passing evidence, valid scope and clean checkouts. |
 | `pi_pr` | Push a verified branch and open or reuse a GitHub PR carrying the evidence summary. |
@@ -143,7 +144,7 @@ The full reference — arguments, gates, edge cases — is in
 | `pi_finish` | Record the outcome (`success_first`, `success_second`, `taken_over`, `abandoned`) and stop the worker. |
 | `pi_report` | Outcome counts by purpose, per-task notes, cost coverage and inconsistent successes. |
 | `pi_metrics` | Usage and cost evidence for active and historical sessions. |
-| `pi_record_cost` | Register orchestrator cost evidence with a source and reference. |
+| `pi_record_cost` | Register sourced orchestrator costs or a final worker price with a reference. |
 | `pi_audit` | Verify the hash-chained audit log, or tail its newest entries. |
 | `pi_claim` | Claim repository paths by hand so other workers stay out. |
 | `pi_release` | Release claims held by a session. |
