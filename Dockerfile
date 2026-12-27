@@ -6,6 +6,7 @@ RUN npm ci
 COPY tsconfig.json tsconfig.ext.json ./
 COPY src ./src
 COPY extensions ./extensions
+COPY scripts/build-extension.mjs ./scripts/build-extension.mjs
 RUN npm run build
 
 # --- runtime stage ---
@@ -26,11 +27,11 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
-# The worker extension is TypeScript: pi loads it with jiti, and it imports
-# ../src/bash-paths.js, so the source tree must be present as well.
-COPY src ./src
-COPY extensions ./extensions
-# The runtime orchestration policy is loaded from the authoritative skill.
+# The worker extension is the standalone ESM bundle in dist/pi-coordinator.js;
+# no src/ or extensions/ tree is needed at runtime.
+RUN test -f dist/pi-coordinator.js
+# Bundled skills handed to workers and the runtime orchestration policy.
+COPY assets ./assets
 COPY codex ./codex
 COPY scripts/container-health.mjs ./scripts/container-health.mjs
 
