@@ -10,10 +10,15 @@ worktree 和分支；daemon 负责文件声明、邮箱、共享看板，以及�
 一行两行的修复，自己改就行。
 
 [![CI](https://github.com/lucasjingcn/pi-coffee/actions/workflows/verify.yml/badge.svg)](https://github.com/lucasjingcn/pi-coffee/actions/workflows/verify.yml)
+[![Release](https://img.shields.io/github/v/release/lucasjingcn/pi-coffee?display_name=tag)](https://github.com/lucasjingcn/pi-coffee/releases/latest)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.19-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![Protocol](https://img.shields.io/badge/protocol-MCP-6E56CF)](https://modelcontextprotocol.io)
+
+**最新版本：[v0.6.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.6.0)。** 此版本加入
+原生 Gitea Pull Request 与精确提交 CI 校验、无损转录分页、更严格的推送默认值，以及只读诊断保留
+验收证明。详见[版本记录](CHANGELOG.md)与 [Gitea 集成指南](docs/integrations/gitea.md)。
 
 ## 为什么需要它
 

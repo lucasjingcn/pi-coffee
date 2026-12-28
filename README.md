@@ -11,10 +11,16 @@ Any MCP client can drive it — Codex and [DeepSeek Harness](docs/integrations/d
 reference clients. Small fixes stay direct.
 
 [![CI](https://github.com/lucasjingcn/pi-coffee/actions/workflows/verify.yml/badge.svg)](https://github.com/lucasjingcn/pi-coffee/actions/workflows/verify.yml)
+[![Release](https://img.shields.io/github/v/release/lucasjingcn/pi-coffee?display_name=tag)](https://github.com/lucasjingcn/pi-coffee/releases/latest)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.19-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![Protocol](https://img.shields.io/badge/protocol-MCP-6E56CF)](https://modelcontextprotocol.io)
+
+**Latest release: [v0.6.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.6.0).** This
+release adds native Gitea pull requests and exact-head CI checks, lossless transcript pagination,
+stricter push defaults, and proof-safe diagnostics. See the [changelog](CHANGELOG.md) and
+[Gitea integration guide](docs/integrations/gitea.md).
 
 ## Why bother
 
