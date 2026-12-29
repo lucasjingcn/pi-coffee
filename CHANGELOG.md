@@ -4,6 +4,18 @@ All notable changes to pi-coffee are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-29
+
+### Added
+
+- Preview task limits, test commands, resource reservations and Git delivery targets with `pi_queue action=plan`.
+- Automatically queue eligible work on dependency, capacity, file or resource contention.
+  Reserve known test ports, databases and caches, track CI and recommend safe handoff actions.
+- Select GitHub or a trusted Gitea origin per repository. Check fetch and push identity before
+  dispatching writes and pin the chosen repository across PR operations.
+- Preserve explicit validators, retry authorization and push controls. Existing installations
+  can adopt dispatch automation and automatic forge selection independently.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

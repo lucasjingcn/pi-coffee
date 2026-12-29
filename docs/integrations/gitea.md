@@ -83,3 +83,19 @@ workflows makes the client fail closed.
 
 The native client is covered by local mock-API tests for pagination, exact-head checks, evidence
 updates, remote isolation, error redaction and merge gating in `tests/gitea.test.mjs`.
+
+## Repository-aware routing
+
+With `PI_COFFEE_FORGE=auto` set the trusted `PI_COFFEE_GITEA_URL`. The same daemon can use
+GitHub.com via gh and Gitea via REST. Prefer HTTPS. Use the existing Gitea token setting or, in auto
+mode, an absolute `PI_COFFEE_GITEA_CREDENTIAL_FILE` pointing at a private Git credential store
+owned by the daemon user (0600). It must have exactly one origin-wide matching credential for
+HTTP Basic authentication. Credentials are never taken from a repository URL or helper. The token
+takes precedence and redirects are refused.
+
+The project's `syncwatch.remote` pins delivery. Otherwise use an explicit push remote, branch
+pushRemote, remote.pushDefault, branch upstream or the sole remote. Configure a default in a
+multi-remote project. Fetch and push URLs must identify the same project. Unknown hosts,
+credential-bearing web URLs, ambiguous destinations and PR target changes block delivery.
+Use `pi_queue action=plan` to check selection locally. Actual PR creation, pushes and merge requests
+remain behind `PI_COFFEE_ALLOW_PUSH=1` and require user authorization.

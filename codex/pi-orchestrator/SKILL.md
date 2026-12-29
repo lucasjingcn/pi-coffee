@@ -317,3 +317,24 @@ Preview template commands via pi_queue before using them. An opt-in retry consum
 and requires authority for the extra model call. A budget stop requires review, not another send.
 Dashboard recommendations and pi_pr watch_ci are advisory. Always verify the current candidate and
 the actual merge checks independently. See docs/reference/scheduling.md.
+
+## Automatic task policy (v0.8)
+
+For eligible work, check tools/list and orchestrate on the current connection. Use pi_queue
+action=plan with the project, scope, purpose and task type. Compare delivery.remote with the
+verified project baseline. If the session has a stale tool list, refresh discovery or use a
+fresh connection to this same local daemon. Do not invent missing fields.
+
+Set automation=true for dispatch. Supply an explicit acceptance command or validators if the
+detected command would miss a requirement. Declare additional dynamic resources and dependencies,
+preserve stricter budgets and request retry_authorized only within existing authority. Keep both
+returned keys private. On state=waiting poll pi_queue with scope_key until started. On a failed
+dependency or needs_review inspect the original delivery. Do not submit a duplicate.
+
+After startup monitor scoped pi_wait, next_action and actual evidence. Answer questions, review
+the full candidate and reverify changes. If the budget runs out, review costs before further model
+use. Take over remaining authorized work directly after exhausted recovery only when the old
+worker has stopped and released locks. Never assume ownership of another chat's job.
+For authorized PRs, enable watch_ci and wait until=ci with consumed notice IDs. When a project
+requires its own PR mechanism, monitor that mechanism on the same verified remote and exact head.
+Do not enable pushes, move to a mirror, spend extra funds or change models to bypass a gate.

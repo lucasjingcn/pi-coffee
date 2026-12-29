@@ -3,6 +3,7 @@ import { MCP_TOOL_ORDER } from "./mcp-server.js";
 import { PI_COFFEE_VERSION } from "./version.js";
 
 export const DAEMON_FEATURES = [
+  "task-automation", "forge-auto", "dispatch-preview",
   "evidence-bundles",
   "validator-chain",
   "hash-chained-audit",

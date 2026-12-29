@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash, randomBytes } from "node:crypto";
+import { nextAction } from "./automation.js";
 import { scheduleSchema, templates } from "./scheduler.js";
 import { batchInput } from "./batch.js";
 import { workerPricing } from "./cost-evidence.js";
@@ -35,7 +36,7 @@ function compactMeta(m: SessionMeta) {
     name: m.name,
     status: m.status,
     schedule: m.schedule, retry_count: m.retryCount, budget_stop: m.budgetStop,
-    failure_class: m.failureClass, ci: m.ci,
+    failure_class: m.failureClass, ci: m.ci, next_action: nextAction(m),
     branch: m.branch,
     worktree: m.worktree,
     model: m.model,
@@ -92,7 +93,7 @@ export function summaryMeta(m: SessionMeta) {
     name: m.name,
     status: m.status,
     schedule: m.schedule, retry_count: m.retryCount, budget_stop: m.budgetStop,
-    failure_class: m.failureClass, ci: m.ci,
+    failure_class: m.failureClass, ci: m.ci, next_action: nextAction(m),
     demand_id: m.spec?.demand_id, work_item: m.spec?.work_item,
     purpose: m.spec?.purpose ?? "unspecified",
     outcome: m.outcome ?? "unrecorded",
@@ -226,9 +227,11 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       description:
         "Create an isolated git worktree + branch and start a long-lived pi coding session in it. Returns a one-time control_key; retain it in this chat for later worker writes. It is never shown by list/status/report.",
       inputSchema: {
+        automation: z.boolean().optional().describe("Use task-aware defaults and queue on contention. Defaults to daemon policy. Explicit schedules always enqueue."),
+        retry_authorized: z.boolean().optional().describe("Allow one extra model call for safe transient recovery only when authorized. Defaults to false."),
         schedule: scheduleSchema.optional().describe("Opt into persistent, scoped dispatch. Waits for blocked_by, capacity and exclusive resources. Retry disabled by default."),
         template: z.enum(["node", "go", "python"]).optional().describe("Fixed acceptance command. Preview with pi_queue templates."),
-        blocked_by: z.array(z.string().min(1)).max(32).optional().describe("Session ids that must integrate before startup (wait only with schedule)"),
+        blocked_by: z.array(z.string().min(1)).max(32).optional().describe("Session ids that must integrate before startup (wait with automation or schedule)"),
         task: z.string().optional().describe("Short task label (used in the session/branch name)"),
         repo: z.string().optional().describe("Repository path (defaults to daemon config)"),
         name: z.string().optional(),
@@ -386,10 +389,15 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
         controlKey,
         scopeKey,
       };
-      if (args.schedule) return json({ ...await coord.enqueue(request), control_key: controlKey, scope_key: scopeKey, warnings });
-      const meta = await coord.spawn(request);
+      const automatic = args.automation ?? coord.config.automation;
+      if (!automatic && args.retry_authorized) return errorJson({error:"retry_authorized requires automation"});
+      const result = automatic ? await coord.autoDispatch(request, !!args.retry_authorized) : undefined;
+      const queued = result?.queued ?? (!automatic && args.schedule ? await coord.enqueue(request) : undefined);
+      if (queued) return json({ ...queued, plan: result?.plan, next_action: "poll_queue",
+        control_key: controlKey, scope_key: scopeKey, warnings });
+      const meta = result?.meta ?? await coord.spawn(request);
 
-      const out: Record<string, unknown> = { ...compactMeta(meta), control_key: controlKey, scope_key: scopeKey };
+      const out: Record<string, unknown> = { ...compactMeta(meta), plan: result?.plan, control_key: controlKey, scope_key: scopeKey };
       if (warnings.length) out.warnings = warnings;
 
       // Advisory: small, single-file, no-acceptance work usually costs more to delegate than to do.
@@ -828,7 +836,7 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
         title: z.string().optional(),
         body: z.string().optional().describe("Override the generated evidence summary"),
         label: z.string().optional(),
-        watch_ci: z.boolean().optional().describe("Track exact-head CI changes in status, audit and dashboard"),
+        watch_ci: z.boolean().optional().describe("Track exact-head CI changes in status, audit and dashboard. On by default with daemon automation"),
       },
     },
     async ({ session_id, control_key, base, title, body, label, watch_ci }) => {
@@ -1072,13 +1080,21 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
     {
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
       title: "Inspect scheduled workers and acceptance templates",
-      description: "List this scope's queued and dispatched IDs, cancel a waiting job with its control key, or preview acceptance templates.",
+      description: "Use action=plan to preview task limits, automatic checks and repository routing without dispatch or network. List this scope's queued and dispatched IDs, cancel a waiting job with its control key, or preview acceptance templates.",
       inputSchema: {
-        action: z.enum(["status","cancel","templates"]).optional(),
+        action: z.enum(["status","cancel","templates","plan"]).optional(),
+        repo: z.string().optional(), branch: z.string().optional(), baseRef: z.string().optional(),
+        task_type: z.enum(TASK_TYPES).optional(), purpose: z.enum(WORKSTREAM_PURPOSES).optional(),
+        scope: z.array(z.string()).optional(), acceptance_command: z.string().optional(),
+        schedule: scheduleSchema.optional(), retry_authorized: z.boolean().optional(),
         scope_key: z.string().min(1).optional(), session_id: z.string().optional(), control_key: z.string().optional(),
       },
     },
-    async ({ action, scope_key, session_id, control_key }) => {
+    async ({ action, scope_key, session_id, control_key, repo, branch, baseRef, task_type, purpose,
+      scope, acceptance_command, schedule, retry_authorized }) => {
+      if (action === "plan") return json(await coord.preview({ repo, branch, baseRef,
+        spec: { goal: "Preview", scope: scope ?? [], task_type, purpose }, acceptanceCommand: acceptance_command,
+        schedule, retryAuthorized: retry_authorized }));
       if (action === "templates") return json({ templates });
       if (!scope_key) return errorJson({ error: "scope_key required" });
       if (action === "cancel") {

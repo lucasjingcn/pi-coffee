@@ -96,7 +96,9 @@ export interface Config {
   /** ACP agent argv used when runner=acp (or when a spec selects ACP without a command). */
   acpCommand: string[];
   /** Code forge used by pi_pr, merge-queue mode and PR-backed confirmations. */
-  forge: "github" | "gitea";
+  forge: "github" | "gitea" | "auto";
+  automation: boolean;
+  autoMaxUsd: number;
   /** GitHub CLI path used by pi_pr / merge-queue mode. */
   ghBin: string;
   /** Remote pushed by pi_pr when forge=github. */
@@ -107,6 +109,7 @@ export interface Config {
   giteaRemote: string;
   /** Gitea personal access token; sent only in the Authorization header. */
   giteaToken: string;
+  giteaCredentialFile: string;
   /** Label applied to created PRs. */
   prLabel: string;
   /** Merge method requested from the forge (default squash). */
@@ -204,7 +207,7 @@ function validateNumber(field: string, key: string, value: number, rules: Number
  */
 function resolveNumber(
   overrides: Partial<Config>,
-  field: "port" | "maxSessions" | "parallelWarnThreshold" | "worktreeTtlMin" | "worktreeFinalTtlMin" | "historySlimDays" | "workerWarnMs" | "workerStallMs" | "workerIdleMs" | "auditMaxMb" | "evidenceTtlDays" | "evidenceKeepPerSession" | "evidenceMaxMb" | "evidenceMaxFileMb" | "validatorTimeoutMs" | "verifyTimeoutMs",
+  field: "autoMaxUsd" | "port" | "maxSessions" | "parallelWarnThreshold" | "worktreeTtlMin" | "worktreeFinalTtlMin" | "historySlimDays" | "workerWarnMs" | "workerStallMs" | "workerIdleMs" | "auditMaxMb" | "evidenceTtlDays" | "evidenceKeepPerSession" | "evidenceMaxMb" | "evidenceMaxFileMb" | "validatorTimeoutMs" | "verifyTimeoutMs",
   key: string,
   fallback: number,
   rules: NumberRules,
@@ -226,7 +229,7 @@ function resolveNumber(
 /** Boolean env vars accept only "0"/"1"; overrides must be real booleans. */
 function resolveBoolean(
   overrides: Partial<Config>,
-  field: "autoClean" | "deleteBranches" | "recoverOnStartup" | "ghAllowEnvToken" | "allowPush" | "dashboardActions",
+  field: "automation" | "autoClean" | "deleteBranches" | "recoverOnStartup" | "ghAllowEnvToken" | "allowPush" | "dashboardActions",
   key: string,
   fallback: boolean,
 ): boolean {
@@ -294,13 +297,13 @@ function resolveRunner(overrides: Partial<Config>): "pi" | "acp" {
 }
 
 /** PR forge: GitHub through gh by default, or Gitea's native REST API. */
-function resolveForge(overrides: Partial<Config>): "github" | "gitea" {
+function resolveForge(overrides: Partial<Config>): Config["forge"] {
   const override = overrides.forge;
-  if (override !== undefined && override !== "github" && override !== "gitea") {
-    invalid("forge", "PI_COFFEE_FORGE", 'expected "github" or "gitea"');
+  if (override !== undefined && override !== "github" && override !== "gitea" && override !== "auto") {
+    invalid("forge", "PI_COFFEE_FORGE", 'expected "auto", "github" or "gitea"');
   }
   const raw = env("PI_COFFEE_FORGE") ?? "github";
-  if (raw !== "github" && raw !== "gitea") invalid("forge", "PI_COFFEE_FORGE", 'expected "github" or "gitea"');
+  if (raw !== "github" && raw !== "gitea" && raw !== "auto") invalid("forge", "PI_COFFEE_FORGE", 'expected "auto", "github" or "gitea"');
   return override ?? raw;
 }
 
@@ -530,10 +533,14 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     runner: resolveRunner(overrides),
     acpCommand: resolveAcpCommand(overrides),
     forge: resolveForge(overrides),
+    automation: resolveBoolean(overrides, "automation", "PI_COFFEE_AUTOMATION", false),
+    autoMaxUsd: resolveNumber(overrides, "autoMaxUsd", "PI_COFFEE_AUTO_MAX_USD", 0,
+      { integer: false, min: 0, max: Number.MAX_SAFE_INTEGER, description: "a non-negative dollar limit" }),
     ghBin: overrides.ghBin ?? env("PI_COFFEE_GH_BIN") ?? "gh",
     ghRemote: overrides.ghRemote ?? env("PI_COFFEE_GH_REMOTE") ?? "origin",
     giteaUrl: overrides.giteaUrl ?? env("PI_COFFEE_GITEA_URL") ?? "",
     giteaRemote: overrides.giteaRemote ?? env("PI_COFFEE_GITEA_REMOTE") ?? env("PI_COFFEE_GH_REMOTE") ?? "origin",
+    giteaCredentialFile: overrides.giteaCredentialFile ?? env("PI_COFFEE_GITEA_CREDENTIAL_FILE") ?? "",
     giteaToken: overrides.giteaToken ?? env("PI_COFFEE_GITEA_TOKEN") ?? "",
     prLabel: overrides.prLabel ?? env("PI_COFFEE_PR_LABEL") ?? "pi-coffee",
     prMergeMethod: resolvePrMergeMethod(overrides),
@@ -547,13 +554,13 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
   };
 
   if (base.workerStallMs <= base.workerWarnMs) invalid("workerStallMs", "PI_COFFEE_WORKER_STALL_MS", "must exceed workerWarnMs");
-  if (base.forge === "gitea") {
+  if (base.forge === "gitea" || (base.forge === "auto" && base.giteaUrl)) {
     let gitea: URL | undefined;
     try { gitea = new URL(base.giteaUrl); } catch { /* reported below */ }
     if (!gitea || (gitea.protocol !== "http:" && gitea.protocol !== "https:") || gitea.username || gitea.password || gitea.search || gitea.hash) {
       invalid("giteaUrl", "PI_COFFEE_GITEA_URL", "expected an http(s) base URL without credentials, query or fragment");
     }
-    if (!base.giteaToken.trim()) invalid("giteaToken", "PI_COFFEE_GITEA_TOKEN", "is required when PI_COFFEE_FORGE=gitea");
+    if (base.forge === "gitea" && !base.giteaToken.trim()) invalid("giteaToken", "PI_COFFEE_GITEA_TOKEN", "is required when PI_COFFEE_FORGE=gitea");
     if (!base.giteaRemote.trim()) invalid("giteaRemote", "PI_COFFEE_GITEA_REMOTE", "must name a Git remote when PI_COFFEE_FORGE=gitea");
   }
   if (base.sandbox === "docker" && base.sandboxImage.trim() === "") {

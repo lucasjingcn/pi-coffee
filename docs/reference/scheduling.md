@@ -1,6 +1,46 @@
 # Scheduling and recovery
 
-Immediate dispatch remains the default. To opt in, call `pi_spawn` with a structured request such as
+## Automatic dispatch
+
+Set `PI_COFFEE_AUTOMATION=1` on the daemon, or use `automation:true` on a spawn. Set
+`automation:false` to keep manual dispatch for one call. Before dispatch, preview with
+
+```json
+{"action":"plan","repo":"/path/to/repo","purpose":"implementation","task_type":"feature","scope":["src/import"]}
+```
+
+This `pi_queue` action inspects local Git state without contacting a forge or creating a worker.
+The preview reports the proposed policy and whether it is enabled. Dispatch checks live capacity
+again. A task without an explicit schedule starts immediately if possible. Full capacity, a busy
+checkout, overlapping claimed paths and resource conflicts cause queuing before work starts.
+Dependencies or an explicit schedule always use the queue. On `state=waiting`, poll with the returned
+scope key. Unknown or cross-scope dependencies are refused. Never replay an uncertain dispatch.
+
+| Work | Default turns | Reported tokens | Priority |
+|---|---:|---:|---:|
+| Review or investigation | 32 | 400,000 | 10 |
+| Mechanical, at most two scope entries | 40 | 600,000 | 5 |
+| Other work | 80 | 1,600,000 | 0 |
+| Refactor, over five scope entries or four or more requirements | 120 | 3,000,000 | 0 |
+
+Review takes precedence, then large tasks. Explicit limits override these defaults. A positive
+`PI_COFFEE_AUTO_MAX_USD` bounds the requested dollar limit. Unknown pricing is never assumed free.
+Extra provider calls require explicit authority via `retry_authorized:true` or `schedule.max_retries:1`.
+Zero retries wins. ACP receives priority and reservations only. Inspect `next_action` and handoff
+flags before takeover. A budget stop requires review.
+
+An explicit command, template or validator chain wins. Otherwise the daemon looks at the committed
+root manifests at the requested base. It prefers Node verify then test, Go module tests, or Python
+test discovery. Mixed or unsupported roots and read-only assignments need an explicit check.
+Preview the proposed check before verification. Only fixed commands are selected. Repository scripts
+still execute as code during verification. Common PORT, --port, localhost URLs, DB_NAME, TEST_DB,
+PGDATABASE, CACHE_NAMESPACE and REDIS_DB literals in checks and validator environments reserve
+matching names. Declare dynamic or external resources explicitly. No .env files are loaded.
+Automation also enables PR check tracking by default. Pass `watch_ci:false` to disable it.
+
+## Explicit scheduling
+
+To request an explicitly scheduled job, call `pi_spawn` with a structured request such as
 
 ```json
 {

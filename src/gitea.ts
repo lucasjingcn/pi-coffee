@@ -8,6 +8,8 @@ interface GiteaOptions {
   baseUrl: string;
   /** Personal access token. It is sent only in the Authorization header. */
   token: string;
+  /** Optional username for an operator-selected, origin-matched Git credential. */
+  basicUser?: string;
   /** Git remote whose owner/repository identifies the API target for each checkout. */
   remote: string;
   fetch?: FetchLike;
@@ -31,6 +33,7 @@ export class GiteaClient implements ForgeClient {
   private readonly base: URL;
   private readonly basePath: string;
   #token: string;
+  #authorization: string;
   private readonly remote: string;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
@@ -45,13 +48,16 @@ export class GiteaClient implements ForgeClient {
     this.base.hash = "";
     if (!options.token.trim()) throw new Error("PI_COFFEE_GITEA_TOKEN is required when PI_COFFEE_FORGE=gitea");
     this.#token = options.token.trim();
+    this.#authorization = options.basicUser
+      ? "Basic " + Buffer.from(options.basicUser + ":" + this.#token).toString("base64")
+      : "token " + this.#token;
     this.remote = options.remote;
     this.fetchImpl = options.fetch ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 30_000;
   }
 
   private redact(message: string): string {
-    return message.split(this.#token).join("[redacted]");
+    return message.split(this.#authorization.slice(6)).join("[redacted]").split(this.#token).join("[redacted]");
   }
 
   /** Resolve the API repository from the selected Git remote, not from a caller-supplied URL. */
@@ -97,10 +103,11 @@ export class GiteaClient implements ForgeClient {
         method,
         headers: {
           accept: "application/json",
-          authorization: `token ${this.#token}`,
+          authorization: this.#authorization,
           ...(body === undefined ? {} : { "content-type": "application/json" }),
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        redirect: "error",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (error) {

@@ -32,7 +32,8 @@ import { evidenceDir, listEvidenceBundles, pruneEvidence, readEvidenceManifest, 
 import { DockerSandbox, WORKER_EXTENSION, WORKER_SESSION_DIR, buildWorkerDockerPrefix } from "./sandbox.js";
 import { AcpClient } from "./runner-acp.js";
 import { checkedPr, observeLanding, type TrackedPr } from "./remote-delivery.js";
-import { GhClient, createGhRunner } from "./gh.js";
+import { githubClient, resolveRoute, routedClient } from "./routing.js";
+import { planTask, type AutomationOptions } from "./automation.js";
 import { GiteaClient } from "./gitea.js";
 import type { ForgeClient } from "./forge.js";
 import type { WorkerTransport } from "./runner.js";
@@ -301,6 +302,8 @@ interface RecoveryCheck {
 // Coordinator
 // ---------------------------------------------------------------------------
 
+class DispatchBusy extends Error {}
+
 export class Coordinator {
   readonly config: Config;
   /** Append-only, hash-chained record of coordinator actions. */
@@ -363,13 +366,7 @@ export class Coordinator {
     this.audit = new AuditLog({ dir: join(config.dataDir, "audit"), maxBytes: config.auditMaxMb * 1024 * 1024 });
     this.gh = config.forge === "gitea"
       ? new GiteaClient({ baseUrl: config.giteaUrl, token: config.giteaToken, remote: config.giteaRemote })
-      : new GhClient(createGhRunner(config.ghBin), () => {
-          const env: NodeJS.ProcessEnv = { ...process.env };
-          delete env.GH_REPO;
-          if (!config.ghAllowEnvToken) delete env.GH_TOKEN;
-          if (config.ghToken) env.GH_TOKEN = config.ghToken;
-          return env;
-        });
+      : githubClient(config);
     if (config.sandbox === "docker") {
       this.sandbox = new DockerSandbox(
         { kind: "docker", image: config.sandboxImage, network: config.sandboxNetwork,
@@ -1494,11 +1491,47 @@ export class Coordinator {
     this.queueTimer.unref();
   }
 
+  private async delivery(repo: string, branch: string, expected?: string) {
+    if (this.config.forge === "auto") return routedClient(this.config, repo, branch, expected);
+    return { client: this.gh, kind: this.config.forge, web: undefined,
+      remote: this.config.forge === "gitea" ? this.config.giteaRemote : this.config.ghRemote };
+  }
+
+  async preview(opts: SpawnOptions & AutomationOptions) {
+    const plan = await planTask(this.config, opts);
+    const repo = opts.repo ?? this.config.defaultRepo;
+    let delivery;
+    try {
+      if (!repo) throw new Error("repository required");
+      const branch = opts.branch ?? await currentBranch(repo);
+      const route = this.config.forge === "auto" ? await resolveRoute(repo, branch, this.config.giteaUrl)
+        : { kind: this.config.forge, remote: this.config.forge === "github" ? this.config.ghRemote : this.config.giteaRemote };
+      delivery = { ...route, push_enabled: this.config.allowPush, gitea_credential_configured: route.kind === "gitea" ? !!(this.config.giteaToken || this.config.giteaCredentialFile) : undefined };
+    } catch { delivery = { kind: "unresolved", push_enabled: false }; }
+    return { ...plan, delivery, enabled: this.config.automation,
+      capacity_available: this.activeCount() + this.reserved < this.config.maxSessions,
+      resources_available: !this.resourcesBusy(plan.schedule.resources ?? []), draining: this.draining };
+  }
+
+  async autoDispatch(opts: SpawnOptions, retryAuthorized: boolean) {
+    this.assertNotDraining("spawn");
+    const plan = await planTask(this.config, { ...opts, retryAuthorized });
+    const request = { ...opts, schedule: plan.schedule, acceptanceCommand: opts.acceptanceCommand ?? plan.inferred_command };
+    if (opts.schedule || opts.blocked_by?.length) return { plan, queued: await this.enqueue(request) };
+    try { return { plan, meta: await this.spawn(request) }; }
+    catch (error) {
+      // Only reservations that fail before creating a worktree may be retried.
+      if (!(error instanceof DispatchBusy)) throw error;
+      return { plan, queued: await this.enqueue(request) };
+    }
+  }
+
   async pollCi() {
     for (const { meta } of this.runtimes.values()) {
       const ci = meta.ci;
       if (this.draining || !ci || meta.outcome || meta.status === "stopped" || ["closed", "stale"].includes(ci.state)) continue;
-      const state = await observeCi(this.gh, meta);
+      const state = await this.delivery(meta.repo, meta.branch, meta.pr?.forgeWeb)
+        .then(route => observeCi(route.client, meta)).catch(() => "unavailable" as const);
       if (meta.ci !== ci || state === ci.state || meta.outcome || this.draining || this.runtimes.get(meta.id)?.meta !== meta) continue;
       if (meta.verification?.id !== meta.pr?.verificationId && state !== "stale") continue;
       meta.ci = { ...ci, state, noticeId: randomBytes(12).toString("hex"), changedAt: Date.now(), changes: ci.changes + 1 };
@@ -1579,7 +1612,7 @@ export class Coordinator {
         const request = this.queue.verify(job, keys);
         await this.spawn(request);
       } catch (error) {
-        const busy = /^(max sessions reached|repository is verifying|scope conflicts|resource busy|acceptance files conflict|daemon is draining)/.test((error as Error).message);
+        const busy = error instanceof DispatchBusy || (this.draining && (error as Error).message.startsWith("daemon is draining"));
         if (busy && !this.runtimes.has(job.id)) this.queue.save({ ...job, reason: "busy" });
         else {
           this.queue.finish(job, "needs_review", "dispatch_failed");
@@ -1647,7 +1680,7 @@ export class Coordinator {
     // daemon. The slot is transferred to the runtime once it is registered;
     // until then, every failure path releases it here.
     const resources = opts.schedule?.resources ?? [];
-    if (this.resourcesBusy(resources)) throw new Error("resource busy");
+    if (this.resourcesBusy(resources)) throw new DispatchBusy("resource busy");
     this.reserveSlot();
     for (const key of resources) this.allocating.add(key);
     const slot = { transferred: false };
@@ -1719,7 +1752,7 @@ export class Coordinator {
       const pre = this.locks.claim(id, scope, "rw", repoIdentity);
       if (!pre.ok) {
         this.locks.releaseAll(id, repoIdentity);
-        throw new Error(
+        throw new DispatchBusy(
           `scope conflicts with active sessions: ${pre.conflicts.map((c) => `${c.path} @ ${c.sessionId}`).join(", ")}`,
         );
       }
@@ -1972,7 +2005,7 @@ export class Coordinator {
     if (this.resuming.has(id)) throw new Error("resume already in progress");
     if (budgetReason(entry)) throw new Error("worker budget exhausted");
     const resources = entry.schedule?.resources ?? [];
-    if (this.resourcesBusy(resources)) throw new Error("resource busy");
+    if (this.resourcesBusy(resources)) throw new DispatchBusy("resource busy");
     this.reserveSlot();
     for (const key of resources) this.allocating.add(key);
     this.resuming.add(id);
@@ -2463,7 +2496,7 @@ export class Coordinator {
   /** Claim a concurrency slot synchronously; throws when the cap (including in-flight spawns) is hit. */
   private reserveSlot(): void {
     if (this.activeCount() + this.reserved >= this.config.maxSessions) {
-      throw new Error(`max sessions reached (${this.config.maxSessions})`);
+      throw new DispatchBusy(`max sessions reached (${this.config.maxSessions})`);
     }
     this.reserved++;
   }
@@ -2491,7 +2524,7 @@ export class Coordinator {
     if (!pre.ok) {
       this.locks.releaseAll(sessionId, repoIdentity);
       this.scheduleSave();
-      throw new Error(`acceptance files conflict with active locks: ${this.conflictSummary(pre.conflicts)}`);
+      throw new DispatchBusy(`acceptance files conflict with active locks: ${this.conflictSummary(pre.conflicts)}`);
     }
     this.locks.release(ACCEPTANCE_PRECHECK_OWNER, acceptancePaths, repoIdentity);
 
@@ -2500,7 +2533,7 @@ export class Coordinator {
       // Not expected (no await between precheck and claim), but never leak partial reservations.
       this.locks.releaseAll(sessionId, repoIdentity);
       this.scheduleSave();
-      throw new Error(`acceptance files conflict with active locks: ${this.conflictSummary(claimed.conflicts)}`);
+      throw new DispatchBusy(`acceptance files conflict with active locks: ${this.conflictSummary(claimed.conflicts)}`);
     }
     return true;
   }
@@ -2871,7 +2904,7 @@ export class Coordinator {
   }
 
   private assertRepoAvailable(identity: string): void {
-    if (this.busyRepos.has(identity)) throw new Error("repository is verifying or integrating; retry after it completes");
+    if (this.busyRepos.has(identity)) throw new DispatchBusy("repository is verifying or integrating; retry after it completes");
   }
 
   authorizeWrite(id: string): void {
@@ -2903,7 +2936,7 @@ export class Coordinator {
       if (verifyLanded && (!prior || prior.targetBranch !== branch || prior.workerSha !== await resolveRef(rt.meta.worktree, "HEAD"))) {
         throw new Error("landed verification requires the original PR, worker and target");
       }
-      const landed = verifyLanded && prior ? await observeLanding(this.gh, rt.meta, prior)
+      const landed = verifyLanded && prior ? await observeLanding((await this.delivery(rt.meta.repo, rt.meta.branch, rt.meta.pr?.forgeWeb)).client, rt.meta, prior)
         .finally(() => this.scheduleSave()) : undefined;
       if (!verifyLanded && rt.meta.pr?.state === "MERGED") throw new Error("use pi_verify landed=true for merged PR");
       // Keep the original binding retryable if the landed run throws before writing a proof.
@@ -3048,6 +3081,7 @@ export class Coordinator {
       }
       if (!b.review || b.review.verificationId !== v.id) throw new Error("joint review required before delivery");
       validateCandidateReview({ requirements: v.requirements }, v.existingValidationChanges, b.review);
+      const route = action === "confirm" && input.pr_number ? await this.delivery(repo, b.targetBranch) : undefined;
       let sha = input.merged_sha,
         checks: string[] | undefined;
       if (action === "confirm") {
@@ -3055,10 +3089,10 @@ export class Coordinator {
         if (b.observed?.pr && (b.observed.pr !== input.pr_number || b.observed.sha !== sha))
           throw new Error("retry with the observed PR and landing");
         if (input.pr_number) {
-          const pr = await this.gh.viewPr(repo, input.pr_number);
+          const pr = await route!.client.viewPr(repo, input.pr_number);
           if (
             pr.number !== input.pr_number ||
-            pr.url !== await this.gh.pullUrl(repo, pr.number) ||
+            pr.url !== await route!.client.pullUrl(repo, pr.number) ||
             pr.state !== "MERGED" ||
             pr.mergeCommit !== sha ||
             pr.baseRefName !== b.targetBranch ||
@@ -3069,7 +3103,7 @@ export class Coordinator {
         }
         b.observed = { sha, at: Date.now(), status: "pending_verification", pr: input.pr_number };
         await this.flush();
-        if (input.pr_number) checks = await this.gh.checkRequired(repo, input.pr_number);
+        if (input.pr_number) checks = await route!.client.checkRequired(repo, input.pr_number);
         await checkLanding(b, repo, sha);
       } else if (action !== "merge" || b.observed) throw new Error("use confirm to reconcile the observed landing");
       await audit(b, "starting", { verificationId: v.id, sha, tree: v.tree });
@@ -3089,7 +3123,7 @@ export class Coordinator {
         tree: v.tree,
         verificationId: v.id,
         at: Date.now(),
-        via: action === "merge" ? "local" : input.pr_number ? (this.config.forge === "gitea" ? "gitea" : "github") : "external",
+        via: action === "merge" ? "local" : route?.kind ?? "external",
         ...(input.pr_number ? { pr: input.pr_number, checks } : {}),
       };
       delete b.observed;
@@ -3153,22 +3187,30 @@ export class Coordinator {
       // Validate forge access and remote identity before any branch is pushed.
       // A bad credential or a configured Gitea remote pointing at another host
       // must not leave a stray remote branch behind.
-      await this.gh.findPr(rt.meta.repo, rt.meta.branch, base);
-      await pushBranch(rt.meta.repo, this.config.forge === "gitea" ? this.config.giteaRemote : this.config.ghRemote, rt.meta.branch);
-      const existing = await this.gh.findPr(rt.meta.repo, rt.meta.branch, base);
+      const route = await this.delivery(rt.meta.repo, rt.meta.branch, rt.meta.pr?.forgeWeb);
+      const { client } = route;
+      if (route.web && (await client.repoUrl(rt.meta.repo)).toLowerCase() !== route.web.toLowerCase())
+        throw new Error("forge repository identity mismatch");
+      await client.findPr(rt.meta.repo, rt.meta.branch, base);
+      if (route.web) {
+        const current = await resolveRoute(rt.meta.repo, rt.meta.branch, this.config.giteaUrl);
+        if (current.remote !== route.remote || current.web !== route.web) throw new Error("delivery remote changed during PR preflight");
+      }
+      await pushBranch(rt.meta.repo, route.remote, rt.meta.branch);
+      const existing = await client.findPr(rt.meta.repo, rt.meta.branch, base);
       const evidence = this.renderPrBody(rt, proof);
       const setWatch = () => {
         if (opts.watch_ci === false || rt.meta.ci?.head !== proof.workerSha || rt.meta.ci?.state === "stale" || rt.meta.ci?.state === "closed") rt.meta.ci = undefined;
-        if (opts.watch_ci && !rt.meta.ci) {
+        if ((opts.watch_ci ?? this.config.automation) && !rt.meta.ci) {
           rt.meta.ci = { head: proof.workerSha, state: "watching", changedAt: Date.now(), changes: 0 };
           this.nextWatch = 0;
         }
       };
-      const binding = { base, head: proof.workerSha, verificationId: proof.id, targetSha: proof.targetSha };
+      const binding = { ...(route.web ? { forgeWeb: route.web } : {}), base, head: proof.workerSha, verificationId: proof.id, targetSha: proof.targetSha };
       if (existing) {
-        const view = await checkedPr(this.gh, rt.meta.repo, existing, rt.meta.branch, proof);
+        const view = await checkedPr(client, rt.meta.repo, existing, rt.meta.branch, proof);
         if (view.state !== "OPEN" || view.body === undefined) throw new Error("open PR and readable body required");
-        await this.gh.updateEvidence(rt.meta.repo, existing.number, view.body, evidence);
+        await client.updateEvidence(rt.meta.repo, existing.number, view.body, evidence);
         rt.meta.pr = { ...existing, ...binding };
         setWatch();
         this.scheduleSave();
@@ -3178,13 +3220,13 @@ export class Coordinator {
       const title = (opts.title ?? `pi-coffee: ${rt.meta.spec?.goal ?? rt.meta.name}`).slice(0, 200);
       const body = [opts.body, evidence].filter(Boolean).join("\n\n");
       const label = opts.label ?? this.config.prLabel;
-      const pr = await this.gh.createPr(rt.meta.repo, {
+      const pr = await client.createPr(rt.meta.repo, {
         base, head: rt.meta.branch, title, body, ...(label ? { label } : {}),
       });
-      if (label) await this.gh.addLabel(rt.meta.repo, pr.number, label);
-      const view = await checkedPr(this.gh, rt.meta.repo, pr, rt.meta.branch, proof);
+      if (label) await client.addLabel(rt.meta.repo, pr.number, label);
+      const view = await checkedPr(client, rt.meta.repo, pr, rt.meta.branch, proof);
       if (view.state !== "OPEN" || view.body === undefined) throw new Error("expected a readable open PR");
-      await this.gh.updateEvidence(rt.meta.repo, pr.number, view.body, evidence);
+      await client.updateEvidence(rt.meta.repo, pr.number, view.body, evidence);
       rt.meta.pr = { number: pr.number, url: pr.url, ...binding };
       setWatch();
       this.scheduleSave();
@@ -3217,7 +3259,7 @@ export class Coordinator {
     const proof = meta.verification;
     if (meta.integration || !meta.pr || !proof) return;
     if (!proof.landedSha && meta.pr.verificationId !== proof.id) throw new Error("PR proof changed; verify the landed commit");
-    const landing = await observeLanding(this.gh, meta, proof).finally(() => this.scheduleSave());
+    const landing = await observeLanding((await this.delivery(meta.repo, meta.branch, meta.pr.forgeWeb)).client, meta, proof).finally(() => this.scheduleSave());
     if (proof.candidateTree !== landing.tree || (proof.landedSha && proof.landedSha !== landing.sha)) {
       throw new Error("merged tree differs from candidate; run pi_verify landed=true, review and finish again");
     }
@@ -3248,12 +3290,13 @@ export class Coordinator {
       if (!rt.meta.pr || rt.meta.pr.verificationId !== proof.id || rt.meta.pr.base !== base) {
         throw new Error("create or refresh the verified pull request first with pi_pr");
       }
-      const viewed = await checkedPr(this.gh, rt.meta.repo, rt.meta.pr, rt.meta.branch, proof);
+      const { client } = await this.delivery(rt.meta.repo, rt.meta.branch, rt.meta.pr.forgeWeb);
+      const viewed = await checkedPr(client, rt.meta.repo, rt.meta.pr, rt.meta.branch, proof);
       if (viewed.state !== "OPEN") throw new Error("only an open PR can be queued");
       await this.auditStrict("orchestrator", "merge_queue", id, { number: rt.meta.pr.number, base, phase: "starting" });
       // Merge method is repository policy (merge-queue rules): a repo that only
       // allows merge commits rejects --squash.
-      await this.gh.queueMerge(rt.meta.repo, rt.meta.pr.number, this.config.prMergeMethod, proof.workerSha);
+      await client.queueMerge(rt.meta.repo, rt.meta.pr.number, this.config.prMergeMethod, proof.workerSha);
       this.scheduleSave();
       await this.auditBestEffort("orchestrator", "merge_queue_complete", id, { number: rt.meta.pr.number, base });
       return { ok: true, queued: true, pr: rt.meta.pr, note: "merge queue accepted the PR; verify the merged commit before recording success" };
@@ -3267,7 +3310,13 @@ export class Coordinator {
       throw new Error("pi_push may only push the controlled worker branch or the repository's current branch");
     }
     if (!this.config.allowPush) throw new Error("pushing is disabled (PI_COFFEE_ALLOW_PUSH=0)");
-    return pushBranch(rt.meta.repo, remote, requested || rt.meta.branch);
+    const branchName = requested || rt.meta.branch;
+    if (this.config.forge === "auto") {
+      const selected = await resolveRoute(rt.meta.repo, branchName, this.config.giteaUrl, remote);
+      if (rt.meta.pr?.forgeWeb && rt.meta.pr.forgeWeb !== selected.web) throw new Error("delivery repository changed");
+      return pushBranch(rt.meta.repo, selected.remote, branchName);
+    }
+    return pushBranch(rt.meta.repo, remote, branchName);
   }
 
   /** Run a shell command inside a worker's worktree (independent verification by Codex). */

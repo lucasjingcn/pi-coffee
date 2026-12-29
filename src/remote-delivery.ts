@@ -12,6 +12,7 @@ export interface RemoteReceipt {
 }
 
 export interface TrackedPr extends PullRequest {
+  forgeWeb?: string;
   base?: string;
   head?: string;
   verificationId?: string;

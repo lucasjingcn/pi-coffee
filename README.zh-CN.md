@@ -16,9 +16,9 @@ worktree 和分支；daemon 负责文件声明、邮箱、共享看板，以及�
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![Protocol](https://img.shields.io/badge/protocol-MCP-6E56CF)](https://modelcontextprotocol.io)
 
-**[v0.7.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.7.0)** 新增可选的
-[持久队列](docs/reference/scheduling.md)、依赖调度、资源互斥、用量预算和有限重试。
-控制台集中展示审查待办、GitHub 或 Gitea 检查、任务质量和成本。
+**[v0.8.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.8.0)** 支持
+[按任务自动调度](docs/reference/scheduling.md)，按仓库识别 GitHub 或 Gitea。
+用 `pi_queue action=plan` 预览验收命令、资源互斥、预算和交付远端。
 详见[版本记录](CHANGELOG.md)与 [Gitea 集成指南](docs/integrations/gitea.md)。
 
 ## 为什么需要它
@@ -141,7 +141,7 @@ Cursor）用 `node scripts/register-clients.mjs` 连接，它会打印确切命�
 | `pi_report` | 按用途统计结局、每任务备注、成本覆盖和“声称成功但无证据”的项。 |
 | `pi_metrics` | 活动与历史会话的用量和成本证据。 |
 | `pi_record_cost` | 登记统筹方开销或补录已结束 worker 的最终价格和依据。 |
-| `pi_queue` | 查看本组队列、取消等待中的任务，预览验收模板。 |
+| `pi_queue` | 预览派工方案与模板、查看队列或取消等待任务。 |
 | `pi_audit` | 校验哈希链审计日志，或读取最新条目。 |
 | `pi_claim` | 手工声明仓库路径，阻止其他 worker 写入。 |
 | `pi_release` | 释放某个会话持有的声明。 |
