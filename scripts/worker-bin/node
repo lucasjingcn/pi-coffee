@@ -1,0 +1,26 @@
+#!/bin/sh
+# Only managed workers put this directory on PATH. No shell evaluation.
+set -efu
+# Resolve the original PATH choice. Preserve nvm, project runtimes and spaces.
+bin=${PI_COFFEE_NODE_REAL:?missing worker runtime}
+oldifs=$IFS
+IFS=:
+for dir in $PATH; do
+  candidate="${dir:-.}/node"
+  if [ -f "$candidate" ] && [ -x "$candidate" ] && ! [ "$candidate" -ef "$0" ]; then
+    bin=$candidate
+    break
+  fi
+done
+IFS=$oldifs
+if [ "${1-}" = "--test" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --test-concurrency|--test-concurrency=*) exec "$bin" "$@" ;;
+      --) break ;;
+    esac
+  done
+  shift
+  exec "$bin" --test "--test-concurrency=${PI_COFFEE_NODE_JOBS:?missing worker limit}" "$@"
+fi
+exec "$bin" "$@"

@@ -102,6 +102,7 @@ checks persisted credentials before startup is installed.
 | Variable | Default | Meaning |
 |---|---|---|
 | `PI_COFFEE_ALLOW_PUSH` | `0` | Explicit opt-in for `pi_push`, `pi_pr` and merge-queue pushes. |
+| `PI_COFFEE_TEST_PARALLELISM` | 2 with daemon automation, otherwise 0 | Per managed host process. 0 disables. See [limits and exceptions](scheduling.md). |
 | `PI_COFFEE_AUTOMATION` | `0` | Set to 1 to enable [automatic dispatch](scheduling.md), budget defaults and PR check tracking. |
 | `PI_COFFEE_AUTO_MAX_USD` | `0` | Optional sampled dollar ceiling per automatic worker. Zero leaves the dollar limit to the caller. |
 | `PI_COFFEE_GITEA_CREDENTIAL_FILE` | *(empty)* | In auto mode only, optional absolute path to a private Git credential store. Used if no API token is set. Only one matching HTTP(S) origin is accepted. |

@@ -126,6 +126,7 @@ test("CI feedback is deduplicated and ignores a check whose head changed in flig
     assert.equal(meta.ci.changes,1);
     assert.equal(meta.ci.state,"passed");
     const first = await coord.wait(["s4"],"ci",0);
+    assert.equal(first.sessions[0].resources,undefined,"no process counters for metadata-only sessions");
     assert.equal(first.timedOut,false);
     const notice = first.sessions[0].ci.noticeId;
     assert.ok(notice);

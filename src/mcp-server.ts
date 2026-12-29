@@ -1,3 +1,4 @@
+import { tokenUsage } from "./scheduler.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash, randomBytes } from "node:crypto";
 import { nextAction } from "./automation.js";
@@ -35,6 +36,7 @@ function compactMeta(m: SessionMeta) {
     id: m.id,
     name: m.name,
     status: m.status,
+    token_usage: m.tokens && tokenUsage(m.tokens), resources: m.resources,
     schedule: m.schedule, retry_count: m.retryCount, budget_stop: m.budgetStop,
     failure_class: m.failureClass, ci: m.ci, next_action: nextAction(m),
     branch: m.branch,
@@ -92,6 +94,7 @@ export function summaryMeta(m: SessionMeta) {
     id: m.id,
     name: m.name,
     status: m.status,
+    token_usage: m.tokens && tokenUsage(m.tokens), resources: m.resources,
     schedule: m.schedule, retry_count: m.retryCount, budget_stop: m.budgetStop,
     failure_class: m.failureClass, ci: m.ci, next_action: nextAction(m),
     demand_id: m.spec?.demand_id, work_item: m.spec?.work_item,

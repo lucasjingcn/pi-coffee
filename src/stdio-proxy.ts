@@ -134,6 +134,17 @@ async function post(body: unknown): Promise<unknown> {
 // stdin framing
 // ---------------------------------------------------------------------------
 
+// A quiet connection can own a long-running task. Never time it out on
+// inactivity. Exit only this bridge when its transport or parent disappears.
+const parent = process.ppid;
+if (process.platform !== "win32" && parent > 1) {
+  setInterval(() => {
+    if (process.ppid !== parent) process.exit(0);
+  }, 5000).unref();
+}
+process.stdout.on("error", () => process.exit(0));
+process.stdin.on("error", () => process.exit(0));
+process.stdin.on("close", () => { if (!ended) process.exit(0); });
 let buf = "";
 let pending = 0;
 let ended = false;
@@ -180,6 +191,8 @@ process.stdin.on("data", (chunk: string) => {
 });
 process.stdin.on("end", () => {
   ended = true;
+  // Preserve normal final-line replies but bound a hung in-flight fetch on EOF.
+  setTimeout(() => process.exit(0), 30000).unref();
   // Flush a final request that arrived without a trailing newline.
   const tail = buf.replace(/\r$/, "");
   buf = "";

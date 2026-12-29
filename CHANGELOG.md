@@ -4,6 +4,13 @@ All notable changes to pi-coffee are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-29
+
+- Split automatic work and cache-read budgets while preserving explicit total-token and cost limits.
+- Limit managed test parallelism, guard common cross-worktree searches and flag long tools.
+- Display per-worker CPU, resident memory, descendants, costs and budget usage.
+- Exit disconnected stdio bridges without expiring idle clients.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

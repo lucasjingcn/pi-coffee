@@ -13,6 +13,7 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { localSearch, searchWarning, unsafeSearch } from "../src/search-scope.js";
 import { bashPaths } from "../src/bash-paths.js";
 
 export default function (pi: ExtensionAPI) {
@@ -265,6 +266,11 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("tool_call", async (event, ctx) => {
+    if (event.toolName === "grep" || event.toolName === "find" || event.toolName === "ls") {
+      const path = (event.input as {path?: string}).path ?? ".";
+      if (!localSearch(ctx.cwd, path)) return { block: true, reason: searchWarning };
+      return undefined;
+    }
     let rels: string[] = [];
 
     if (event.toolName === "edit" || event.toolName === "write") {
@@ -274,6 +280,7 @@ export default function (pi: ExtensionAPI) {
     } else if (event.toolName === "bash") {
       const cmd = (event.input as any)?.command;
       if (typeof cmd === "string") {
+        if (unsafeSearch(ctx.cwd, cmd)) return { block: true, reason: searchWarning };
         const paths = bashPaths(cmd).map((p) => relInRepo(ctx, p));
         if (paths.some((p) => !p)) return { block: true, reason: "Recognized shell write target escapes the worker worktree or enters Git metadata." };
         rels = paths as string[];

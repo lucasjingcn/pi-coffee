@@ -681,3 +681,23 @@ export function bashPaths(cmd: string): string[] {
 
   return [...out];
 }
+
+/** Literal command groups for best-effort search scoping. Drop redirection
+ * operands so `grep -r term . >/dev/null` remains a local search. */
+export function commandWords(cmd: string): string[][] {
+  const commands: string[][] = [];
+  let words: string[] = [];
+  let skip = false;
+  for (const token of tokenize(cmd)) {
+    if (token.kind === "op") {
+      if (SEPARATORS.has(token.value)) {
+        if (words.length) commands.push(words);
+        words = [];
+      }
+      skip = REDIRECT_OPS.has(token.value);
+    } else if (skip) skip = false;
+    else if (token.kind === "word") words.push(token.value);
+  }
+  if (words.length) commands.push(words);
+  return commands;
+}

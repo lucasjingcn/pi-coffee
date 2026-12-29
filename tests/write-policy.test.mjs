@@ -55,6 +55,14 @@ test('write policy fails closed on outages and malformed replies, recovers and r
       assert.equal((await run('bash',{command:'dd if=/dev/null of=../outside/out.bin'})).block,true,'dd of= is a write target');
       assert.equal((await run('bash',{command:'bash -c "printf x > ../outside/f"'})).block,true,'literal -c scripts are scanned');
       assert.equal(await run('bash',{command:'ls .. 2>/dev/null | head -5'}),undefined,'null device redirects stay allowed');
+      for (const tool of ['grep','find','ls']) {
+        assert.equal((await run(tool,{path:'../outside'})).block,true);
+        assert.equal((await run(tool,{path:'escaped'})).block,true);
+        assert.equal(await run(tool,{path:'.'}),undefined);
+      }
+      for (const command of ['grep -rn needle ../','rg -e needle ../outside','cd ../outside && find .','find escaped','rg --files ..','bash -c "grep -r abc ../outside"']) {
+        assert.equal((await run('bash',{command})).block,true,command);
+      }
       assert.equal(await run('bash',{command:'grep -r x . >/dev/null 2>&1'}),undefined,'silencing output stays allowed');
       assert.equal(await run('bash',{command:'ls .. 2>/dev/stderr | head -5'}),undefined,'stderr redirects stay allowed');
       assert.equal(await run('bash',{command:'echo ok >/dev/stdout; echo e >/dev/fd/2'}),undefined,'fd self-references stay allowed');

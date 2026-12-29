@@ -15,6 +15,7 @@
  * token. Responses come from an explicit field allowlist, so key hashes, worker
  * process identities and the token never reach HTML or JSON.
  */
+import { tokenUsage } from "./scheduler.js";
 import { workerPricing } from "./cost-evidence.js";
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -54,6 +55,9 @@ type IntegrationView = Pick<IntegrationRecord,
   "targetBranch" | "previousTargetSha" | "mergedSha" | "integratedAt">;
 
 interface SessionSummary {
+  resources?: SessionMeta["resources"];
+  usage?: ReturnType<typeof tokenUsage>;
+  limits?: { work?: number; cache?: number; total?: number; usd?: number; turns?: number };
   next?: string;
   priority?: number;
   ci?: string;
@@ -187,7 +191,12 @@ function nextAction(meta: SessionMeta): [number, string] | undefined {
 
 function summarize(meta: SessionMeta): SessionSummary {
   const action = nextAction(meta);
+  const limits = meta.schedule;
   const summary: SessionSummary = {
+    resources: meta.resources,
+    usage: meta.tokens && tokenUsage(meta.tokens),
+    limits: limits && {work: limits.max_work_tokens, cache: limits.max_cache_read_tokens,
+      total: limits.max_tokens, usd: limits.max_usd, turns: limits.max_turns},
     next: action?.[1], priority: action?.[0], ci: meta.ci?.state,
     failure: meta.failureClass, retries: meta.retryCount, budgetStop: meta.budgetStop,
     taskType: meta.spec?.task_type ?? "unspecified",
@@ -378,9 +387,52 @@ const CLIENT_SCRIPT = `
       known.length ? cost(total) : "n/a", rows.length - known.length];
   }
 
+  function renderResources(sessions) {
+    const wrap = document.getElementById("resources");
+    const items = sessions.filter(s => ["starting","working","idle","stopping"].includes(s.status));
+    const label = document.getElementById("resourceCount");
+    label.textContent = items.length + " active";
+    wrap.replaceChildren();
+    if (!items.length) wrap.textContent = "No active workers.";
+    function pair(value, limit) {
+      return (value == null ? "—" : value.toLocaleString("en-US")) + (limit ? " / " + limit.toLocaleString("en-US") : "");
+    }
+    for (const s of items) {
+      const card = document.createElement("article");
+      const r = s.resources || {}, l = r.load, u = s.usage || {}, b = s.limits || {};
+      const title = document.createElement("strong");
+      title.textContent = s.id + " · " + s.name + " · " + s.status;
+      card.append(title);
+      function metric(name, value) {
+        const line = document.createElement("div");
+        const number = document.createElement("b");
+        number.textContent = value;
+        line.append(name,number);
+        card.append(line);
+      }
+      metric("CPU", l ? l.cpuPercent + "%" : "—");
+      metric("Resident memory", l ? (l.rssKiB / 1024).toFixed(1) + " MiB" : "—");
+      metric("Child processes", l ? l.descendants : "—");
+      metric("Test parallelism", r.parallelism || "default");
+      metric("Work tokens", pair(u.work, b.work));
+      metric("Cache reads", pair(u.cacheRead, b.cache));
+      if (b.total) metric("Total tokens", pair(u.total, b.total));
+      metric("Turns", pair(s.turns,b.turns));
+      metric("Cost", cost(s.cost) + (b.usd ? " / " + cost(b.usd) : ""));
+      const note = document.createElement("small");
+      note.className = r.slow ? "slow" : "muted";
+      note.textContent = (r.slow ? "Long-running tool · " : "") +
+        (r.activeTools ? Math.floor(r.longestToolMs / 1000) + "s in tool · " : "") +
+        (l ? "Sampled " + new Date(l.sampledAt).toLocaleTimeString() : "Process sample unavailable");
+      card.append(note);
+      wrap.append(card);
+    }
+  }
+
   function render(sessions) {
     current = sessions;
     sessions = sessions.filter(matches);
+    renderResources(sessions);
     const tasks = sessions.filter(s => s.next).sort((a,b) => a.priority-b.priority || a.lastActivity-b.lastActivity);
     const focus = document.activeElement?.dataset?.worker;
     inbox.replaceChildren();
@@ -513,6 +565,12 @@ function renderPage(sessions: SessionSummary[], nonce: string, actions: boolean)
   body { max-width: 1500px; margin: auto; }
   header, .toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
   .scroll { overflow:auto; }
+  #resources { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr)); gap:12px; margin:12px 0; }
+  #resources article { background:#151e27; border:1px solid #31404d; border-radius:10px; padding:14px; min-width:0; overflow-wrap:anywhere; }
+  #resources article > div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px; font-size:13px; color:#b6c6d6; }
+  #resources b { color:#e6edf3; font-variant-numeric:tabular-nums; }
+  #resources strong, #resources small { display:block; padding:5px 0; }
+  #resources .slow { color:#ffbd72; }
   details, #review { margin:12px 0; padding:14px; border:1px solid #303943; border-radius:10px; background:#151c22; }
   summary { cursor:pointer; font-weight:600; color:#9ecbff; }
   button, input, select { color:inherit; background:#101418; border:1px solid #405367; border-radius:6px; padding:10px; font:inherit; max-width:100%; }
@@ -546,6 +604,9 @@ function renderPage(sessions: SessionSummary[], nonce: string, actions: boolean)
 <div class="toolbar"><strong id="counts">Review inbox</strong>
 <label>Filter <input id="filter" type="search" placeholder="Session, task, CI or model"></label></div>
 <div id="review" aria-label="Review inbox"></div>
+<details open><summary>Worker resources · <span id="resourceCount">loading</span></summary>
+<div id="resources"></div>
+<small class="muted">Worker and descendants · CPU may exceed 100% across cores · RSS includes shared pages · Work tokens exclude cache reads.</small></details>
 <details open><summary>Quality and worker cost</summary>
 <p><label>Group by <select id="groupBy"><option value="taskType">Task</option><option value="purpose">Purpose</option><option value="model">Model</option></select></label></p>
 <div class="scroll"><table><thead><tr><th>Group</th><th>Sessions</th><th>Finished</th><th>First pass</th><th>Second pass</th><th>Taken over / abandoned</th><th>Known USD</th><th>Unpriced</th></tr></thead><tbody id="groups"></tbody></table></div>

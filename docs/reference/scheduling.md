@@ -16,12 +16,18 @@ checkout, overlapping claimed paths and resource conflicts cause queuing before 
 Dependencies or an explicit schedule always use the queue. On `state=waiting`, poll with the returned
 scope key. Unknown or cross-scope dependencies are refused. Never replay an uncertain dispatch.
 
-| Work | Default turns | Reported tokens | Priority |
+| Work | Default turns | Work tokens | Priority |
 |---|---:|---:|---:|
 | Review or investigation | 32 | 400,000 | 10 |
 | Mechanical, at most two scope entries | 40 | 600,000 | 5 |
 | Other work | 80 | 1,600,000 | 0 |
 | Refactor, over five scope entries or four or more requirements | 120 | 3,000,000 | 0 |
+
+Work tokens count input, output and cache writes. Automatic plans set `max_work_tokens`
+and a separate `max_cache_read_tokens` at eight times the tier's work allowance.
+Missing breakdowns receive no cache discount. Explicit `max_tokens` and saved legacy
+schedules retain their original all-token caps. Any configured cap can stop the worker.
+Provider cost and turn limits remain independent of token accounting.
 
 Review takes precedence, then large tasks. Explicit limits override these defaults. A positive
 `PI_COFFEE_AUTO_MAX_USD` bounds the requested dollar limit. Unknown pricing is never assumed free.
@@ -83,3 +89,27 @@ Inspect the original worktree and history before deciding whether to start over.
   Use false on a subsequent PR call to disable tracking. No automated push, correction or merge.
 - Worker claims and writes wait up to six seconds for a verification or integration lock.
   A 423 response means retry after checking the session. No write is authorized by a timeout.
+
+## Worker resources
+
+The dashboard and pi_status show live CPU, summed RSS (shared memory can be counted twice),
+descendant count and elapsed tool time. CPU follows the host ps convention and can exceed
+100% across cores. POSIX samples run every five seconds for active workers with verified
+process identity. Unsupported or stale samples display as unavailable. Container figures
+cover the host launcher only. Two minutes in a tool requests inspection without stopping it.
+
+PI_COFFEE_TEST_PARALLELISM accepts 0 to 128. Daemon automation defaults to 2, otherwise
+0 disables the feature. On POSIX hosts a managed PATH entry adds --test-concurrency when
+a command starts with node --test without that flag. Explicit flags, absolute executables
+and replaced PATHs take precedence. Go, Rayon, Cargo and Vitest receive native parallelism
+environment defaults. Validators may supply explicit settings. These are per-runner defaults,
+not a system-wide process quota. They do not control separate clients or Docker internals.
+
+Pi workers guard grep, find and ls tool paths and common literal shell searches. pi_exec
+uses the same shell checks. Prefer local roots such as src or a dot. Shell expansions,
+scripts and implicit symlink traversal cannot be isolated completely with argument checks.
+Use the Docker sandbox when OS-level isolation is required.
+
+New stdio bridges exit on a lost parent on POSIX or a broken stream. Clean input EOF
+allows pending responses to flush for up to 30 seconds. Healthy idle connections have
+no inactivity timeout. Restart the client to replace bridges started by earlier versions.

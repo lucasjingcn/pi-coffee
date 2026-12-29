@@ -16,8 +16,8 @@ worktree 和分支；daemon 负责文件声明、邮箱、共享看板，以及�
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![Protocol](https://img.shields.io/badge/protocol-MCP-6E56CF)](https://modelcontextprotocol.io)
 
-**[v0.8.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.8.0)** 支持
-[按任务自动调度](docs/reference/scheduling.md)，按仓库识别 GitHub 或 Gitea。
+**[v0.9.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.9.0)** 新增实时资源面板、
+[缓存独立预算与测试并发控制](docs/reference/scheduling.md)、工作树搜索限制和失联代理自动退出。
 用 `pi_queue action=plan` 预览验收命令、资源互斥、预算和交付远端。
 详见[版本记录](CHANGELOG.md)与 [Gitea 集成指南](docs/integrations/gitea.md)。
 

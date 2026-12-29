@@ -10,6 +10,8 @@ export const scheduleSchema = z.object({
   priority: z.number().int().min(-100).max(100).optional(),
   resources: z.array(z.string().trim().toLowerCase().regex(/^(?:port:(?:[1-9]\d{0,4})|(?:db|cache|exclusive):[a-z0-9][a-z0-9._-]{0,63})$/)
     .refine(s => !s.startsWith("port:") || Number(s.slice(5)) <= 65535)).max(32).optional(),
+  max_work_tokens: z.number().int().positive().safe().optional(),
+  max_cache_read_tokens: z.number().int().positive().safe().optional(),
   max_tokens: z.number().int().positive().safe().optional(),
   max_usd: z.number().finite().positive().optional(),
   max_turns: z.number().int().positive().safe().optional(),
@@ -17,14 +19,29 @@ export const scheduleSchema = z.object({
 }).strict();
 export type Schedule = z.infer<typeof scheduleSchema>;
 
+// Preserve explicit all-token limits and legacy schedules. Credit only cache
+// reads actually reported by the provider. Missing splits receive no discount.
+export function tokenUsage(usage: SessionMeta["tokens"]) {
+  const count = (n?: number) => Number.isSafeInteger(n) && n! >= 0 ? n! : 0;
+  const input = count(usage?.input), output = count(usage?.output);
+  const read = count(usage?.cacheRead), write = count(usage?.cacheWrite);
+  const total = Math.max(count(usage?.total), input + output + read + write);
+  return { input, output, cacheRead: read, cacheWrite: write, total, work: total - read };
+}
+
+export function hasBudget(s: Schedule) {
+  return !!(s.max_tokens || s.max_work_tokens || s.max_cache_read_tokens || s.max_turns || s.max_usd);
+}
+
 export function budgetReason(meta: SessionMeta) {
   const limits = meta.schedule;
   if (!limits) return;
   if (meta.budgetStop) return meta.budgetStop;
-  const usage = meta.tokens;
-  const tokens = usage?.total ?? ((usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0));
+  const {total: tokens, work, cacheRead} = tokenUsage(meta.tokens);
   if (limits.max_turns && (meta.turns ?? 0) >= limits.max_turns) return "turns";
   if (limits.max_tokens && tokens >= limits.max_tokens) return "tokens";
+  if (limits.max_work_tokens && work >= limits.max_work_tokens) return "work_tokens";
+  if (limits.max_cache_read_tokens && cacheRead >= limits.max_cache_read_tokens) return "cache_read_tokens";
   if (limits.max_usd) {
     const amount = workerPricing(meta).amount;
     if (amount === null && (tokens || meta.turns)) return "unpriced";

@@ -1,5 +1,5 @@
 import { git } from "./worktree.js";
-import { scheduleSchema, templates, type Schedule } from "./scheduler.js";
+import { hasBudget, scheduleSchema, templates, type Schedule } from "./scheduler.js";
 import type { Config } from "./config.js";
 import type { SessionMeta, SpawnOptions } from "./manager.js";
 
@@ -91,14 +91,17 @@ export async function planTask(config: Config, opts: SpawnOptions & AutomationOp
     }
   }
   const explicit = scheduleSchema.parse(opts.schedule ?? {});
-  if (!pi && (explicit.max_retries || explicit.max_tokens || explicit.max_turns || explicit.max_usd))
+  if (!pi && (explicit.max_retries || hasBudget(explicit)))
     throw new Error("ACP does not support budgets or auto-resume");
+  const {max_tokens: work, ...defaults} = limits[tier];
   const schedule: Schedule = scheduleSchema.parse({
-    ...(pi ? { ...limits[tier], max_retries: opts.retryAuthorized ? 1 : 0 } : { priority: limits[tier].priority }),
+    ...(pi ? { ...defaults,
+      ...(explicit.max_tokens ? {} : { max_work_tokens: work, max_cache_read_tokens: 8 * work }),
+      max_retries: opts.retryAuthorized ? 1 : 0 } : { priority: limits[tier].priority }),
     ...explicit, resources: reservations(signals, explicit.resources ?? []),
     ...(pi && config.autoMaxUsd > 0 ? {max_usd: Math.min(explicit.max_usd ?? Infinity, config.autoMaxUsd)} : {}),
   });
-  return { tier, schedule, acceptance: validators.length ? "validators" : opts.acceptanceCommand !== undefined ? "explicit"
+  return { tier, schedule, test_parallelism: config.sandbox === "docker" ? 0 : config.testParallelism, acceptance: validators.length ? "validators" : opts.acceptanceCommand !== undefined ? "explicit"
     : inferred?.command ? "detected" : "manual", inferred_command: inferred?.command, watch_ci: true };
 }
 
@@ -109,6 +112,7 @@ export function nextAction(m: SessionMeta) {
   if (m.handoff?.safeToTakeOver && m.handoff.locksReleased && !m.shutdownUnconfirmed)
     return m.budgetStop ? "review_budget" : "take_over";
   if (m.status === "error" || m.status === "stopped") return "inspect_shutdown";
+  if (m.resources?.slow) return "inspect_tool";
   if (m.status !== "idle") return "wait";
   if (m.ci && ["failed","stale","unavailable"].includes(m.ci.state)) return "inspect_ci";
   if (m.integration || m.reviewAcceptance) return "finish";

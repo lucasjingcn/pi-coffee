@@ -320,6 +320,11 @@ the actual merge checks independently. See docs/reference/scheduling.md.
 
 ## Automatic task policy (v0.8)
 
+Keep searches inside the assigned worktree. Check test_parallelism and the work and cache-read
+limits before dispatch. Explicit max_tokens counts all tokens. When next_action is inspect_tool,
+check scoped pi_status resources and tool progress before intervening. A slow tool alone never
+authorizes stopping a worker or restarting the daemon.
+
 For eligible work, check tools/list and orchestrate on the current connection. Use pi_queue
 action=plan with the project, scope, purpose and task type. Compare delivery.remote with the
 verified project baseline. If the session has a stale tool list, refresh discovery or use a

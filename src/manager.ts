@@ -1,4 +1,6 @@
-import { JobStore, budgetReason, classifyFailure, digest, scheduleSchema, type Schedule } from "./scheduler.js";
+import { unsafeSearch, searchWarning } from "./search-scope.js";
+import { sampleWorkers, testEnv, type ResourceView, type WorkerLoad } from "./resources.js";
+import { JobStore, hasBudget, budgetReason, classifyFailure, digest, scheduleSchema, type Schedule } from "./scheduler.js";
 import { observeCi, type CiWatch } from "./ci-watch.js";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -127,6 +129,7 @@ interface WorkerHandoff {
 export interface SessionMeta {
   schedule?: Schedule;
   failureClass?: ReturnType<typeof classifyFailure> | "timeout" | "budget" | "shutdown" | "process";
+  resources?: ResourceView;
   budgetStop?: string;
   retryCount?: number;
   ranTool?: boolean;
@@ -205,6 +208,8 @@ export interface SessionMeta {
 interface Runtime {
   lastProgressAt?: number;
   activeTools?: Set<string>;
+  toolStarts?: Map<string,number>;
+  load?: WorkerLoad;
   providerFailed?: boolean;
   cancelRecovery?: boolean;
   recovering?: boolean;
@@ -1475,10 +1480,29 @@ export class Coordinator {
   private readonly allocating = new Set<string>();
   private readonly resuming = new Set<string>();
 
+  private nextSample = 0;
+  private sampling = false;
+  private async sampleResources() {
+    const live = [...this.runtimes.values()].filter(r => r.meta.workerProcess && r.client && !r.client.hasExited);
+    if (!live.length) return;
+    this.sampling = true;
+    try {
+      const loads = await sampleWorkers(live.map(r => r.meta.workerProcess!));
+      for (const rt of live) {
+        const pid = rt.meta.workerProcess?.pid;
+        rt.load = pid && !rt.client.hasExited ? loads.get(pid) : undefined;
+      }
+    } finally { this.sampling = false; }
+  }
+
   startScheduler() {
     if (this.queueTimer) return;
     this.queueTimer = setInterval(() => {
       if (this.draining) return;
+      if (!this.sampling && Date.now() >= this.nextSample) {
+        this.nextSample = Date.now() + 5000;
+        void this.sampleResources().catch(() => logLine("pi-coffee","resource sampling unavailable"));
+      }
       if (!this.dispatchTask) this.dispatchTask = this.dispatchQueued()
         .catch(() => logLine("pi-coffee", "queue dispatch failed; inspect queue storage"))
         .finally(() => { this.dispatchTask = undefined; });
@@ -1552,7 +1576,7 @@ export class Coordinator {
       thinking: opts.thinking ?? this.config.thinking, schedule: scheduleSchema.parse(opts.schedule),
       controlKeyHash: digest(controlKey), scopeKeyHash: digest(scopeKey) };
     if ((opts.spec?.runner?.kind ?? this.config.runner) === "acp" &&
-        (opts.schedule?.max_tokens || opts.schedule?.max_usd || opts.schedule?.max_turns || opts.schedule?.max_retries))
+        ((opts.schedule && hasBudget(opts.schedule)) || opts.schedule?.max_retries))
       throw new Error("ACP does not support budgets or auto-resume");
     if (this.queue.pending().length >= 256) throw new Error("queue is full");
     for (const dep of opts.blocked_by ?? []) {
@@ -1841,7 +1865,7 @@ export class Coordinator {
           command: acpCommand,
           cwd: wt.dir,
           transcriptPath: join(sessionDirHost, "acp.jsonl"),
-          env: opts.spec?.runner?.env,
+          env: { ...testEnv(this.config.testParallelism), ...opts.spec?.runner?.env },
           name,
         })
       : new PiRpcClient({
@@ -1857,6 +1881,7 @@ export class Coordinator {
           skillDir: this.sandbox ? undefined : this.config.skillsDir || undefined,
           ...(sandboxPrefix ? { spawnPrefix: sandboxPrefix } : {}),
           env: {
+            ...testEnv(this.config.testParallelism),
             PI_CODING_AGENT_DIR: this.sandbox ? "/session/agent" : workerAgentDir,
             PI_COORD_URL: this.sandbox
               ? `http://${this.config.sandboxCoordHost}:${this.config.port}`
@@ -2135,6 +2160,7 @@ export class Coordinator {
       skillDir: this.sandbox ? undefined : this.config.skillsDir || undefined,
       ...(resumeSandboxPrefix ? { spawnPrefix: resumeSandboxPrefix } : {}),
       env: {
+        ...testEnv(this.config.testParallelism),
         PI_CODING_AGENT_DIR: this.sandbox ? "/session/agent" : join(sessionDir, "agent"),
         PI_COORD_URL: this.sandbox
           ? `http://${this.config.sandboxCoordHost}:${this.config.port}`
@@ -2211,6 +2237,8 @@ export class Coordinator {
           if (rt.meta.outcome === undefined) rt.meta.status = "working";
           break;
         case "agent_settled":
+          rt.activeTools?.clear();
+          rt.toolStarts?.clear();
           if (rt.stopping) break;
           if (rt.providerFailed) { void this.failWorker(rt, "provider_error"); break; }
           if (rt.meta.outcome === undefined) rt.meta.status = "idle";
@@ -2226,6 +2254,7 @@ export class Coordinator {
         case "tool_execution_start":
           rt.meta.ranTool = true;
           (rt.activeTools ??= new Set()).add(event.toolCallId);
+          (rt.toolStarts ??= new Map()).set(event.toolCallId, Date.now());
           rt.lastProgressAt = Date.now();
           // A worker that starts executing a tool is demonstrably active again;
           // drop a stale stall warning that a previous quiet period published.
@@ -2233,6 +2262,7 @@ export class Coordinator {
           break;
         case "tool_execution_end":
           rt.activeTools?.delete(event.toolCallId);
+          rt.toolStarts?.delete(event.toolCallId);
           rt.lastProgressAt = Date.now();
           break;
         case "auto_retry_start":
@@ -2429,9 +2459,10 @@ export class Coordinator {
     const m = rt.meta, limits = m.schedule;
     if (!limits || m.outcome || rt.stopping || !["idle","working"].includes(m.status) || this.runtimes.get(m.id) !== rt) return;
     const noTokens = !m.tokens || ![m.tokens.total, m.tokens.input, m.tokens.output].some(Number.isFinite);
-    const missing = (limits.max_tokens && noTokens) || (limits.max_turns && !Number.isFinite(m.turns)) ||
+    const missing = ((limits.max_tokens || limits.max_work_tokens) && noTokens) ||
+      (limits.max_cache_read_tokens && noTokens) || (limits.max_turns && !Number.isFinite(m.turns)) ||
       (limits.max_usd && !Number.isFinite(m.cost) && noTokens);
-    const reason = budgetReason(m) ?? ((missing || unavailable) && (limits.max_tokens || limits.max_usd || limits.max_turns) ? "stats_unavailable" : undefined);
+    const reason = budgetReason(m) ?? ((missing || unavailable) && hasBudget(limits) ? "stats_unavailable" : undefined);
     if (!reason) return;
     m.budgetStop = reason;
     void this.failWorker(rt, "budget_exhausted");
@@ -2640,7 +2671,15 @@ export class Coordinator {
   }
 
   private snapshotOf(rt: Runtime): SessionMeta {
-    return { ...rt.meta, pendingQuestions: [...rt.meta.pendingQuestions] };
+    const now = Date.now();
+    let longestToolMs = 0;
+    for (const start of rt.toolStarts?.values() ?? []) longestToolMs = Math.max(longestToolMs, now - start);
+    const resources = !rt.client || rt.client.hasExited ? undefined : {
+      load: rt.load && now - rt.load.sampledAt <= 15000 ? rt.load : undefined,
+      activeTools: rt.activeTools?.size ?? 0, longestToolMs, slow: longestToolMs >= 120000,
+      parallelism: this.sandbox ? 0 : this.config.testParallelism,
+    };
+    return { ...rt.meta, resources, pendingQuestions: [...rt.meta.pendingQuestions] };
   }
 
   private knownSessions(): SessionMeta[] {
@@ -2949,7 +2988,7 @@ export class Coordinator {
           const effectiveTimeout = validatorTimeout ?? timeoutMs;
           return this.sandbox
             ? this.sandbox.run(cwd, command, effectiveTimeout, env, rt.meta.repo)
-            : runCommand(command, cwd, effectiveTimeout, false, env);
+            : runCommand(command, cwd, effectiveTimeout, false, { ...testEnv(this.config.testParallelism), ...env });
         },
         timeoutMs, landed);
       // Audit before the proof becomes usable: `pi_merge` only re-checks the
@@ -3061,7 +3100,7 @@ export class Coordinator {
           (cwd, command, timeout, env) =>
             this.sandbox
               ? this.sandbox.run(cwd, command, timeout ?? 600000, env, repo)
-              : runCommand(command, cwd, timeout ?? 600000, false, env),
+              : runCommand(command, cwd, timeout ?? 600000, false, { ...testEnv(this.config.testParallelism), ...env }),
           600000,
         );
         await audit(b, "result", { id: v.id, passed: v.passed, tree: v.tree, manifest: v.evidence.manifestSha256 });
@@ -3328,9 +3367,10 @@ export class Coordinator {
   ): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean; verificationPreserved?: boolean }> {
     const rt = this.get(id);
     this.assertUnfinished(rt);
+    if (unsafeSearch(rt.meta.worktree, command)) throw new Error(searchWarning);
     return this.withRepoGuard(rt, async () => {
       const hadProof = rt.meta.verification !== undefined;
-      const result = await runCommand(command, rt.meta.worktree, timeoutMs, login);
+      const result = await runCommand(command, rt.meta.worktree, timeoutMs, login, testEnv(this.config.testParallelism));
       if (!hadProof) return result;
       try {
         // A diagnostic may be read-only. Keep proof only while the same

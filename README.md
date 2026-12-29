@@ -17,9 +17,9 @@ reference clients. Small fixes stay direct.
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![Protocol](https://img.shields.io/badge/protocol-MCP-6E56CF)](https://modelcontextprotocol.io)
 
-**[v0.8.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.8.0)** adds
-[task-aware scheduling](docs/reference/scheduling.md) and automatic GitHub/Gitea selection.
-Preview checks, resource reservations and worker limits with `pi_queue action=plan`.
+**[v0.9.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.9.0)** adds a live worker resource panel,
+[separate cache budgets and test parallelism](docs/reference/scheduling.md), scoped searches
+and automatic cleanup of disconnected bridges. Preview limits with `pi_queue action=plan`.
 See the [changelog](CHANGELOG.md) and [Gitea guide](docs/integrations/gitea.md).
 
 ## Why bother

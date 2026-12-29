@@ -98,6 +98,7 @@ export interface Config {
   /** Code forge used by pi_pr, merge-queue mode and PR-backed confirmations. */
   forge: "github" | "gitea" | "auto";
   automation: boolean;
+  testParallelism: number;
   autoMaxUsd: number;
   /** GitHub CLI path used by pi_pr / merge-queue mode. */
   ghBin: string;
@@ -207,7 +208,7 @@ function validateNumber(field: string, key: string, value: number, rules: Number
  */
 function resolveNumber(
   overrides: Partial<Config>,
-  field: "autoMaxUsd" | "port" | "maxSessions" | "parallelWarnThreshold" | "worktreeTtlMin" | "worktreeFinalTtlMin" | "historySlimDays" | "workerWarnMs" | "workerStallMs" | "workerIdleMs" | "auditMaxMb" | "evidenceTtlDays" | "evidenceKeepPerSession" | "evidenceMaxMb" | "evidenceMaxFileMb" | "validatorTimeoutMs" | "verifyTimeoutMs",
+  field: "testParallelism" | "autoMaxUsd" | "port" | "maxSessions" | "parallelWarnThreshold" | "worktreeTtlMin" | "worktreeFinalTtlMin" | "historySlimDays" | "workerWarnMs" | "workerStallMs" | "workerIdleMs" | "auditMaxMb" | "evidenceTtlDays" | "evidenceKeepPerSession" | "evidenceMaxMb" | "evidenceMaxFileMb" | "validatorTimeoutMs" | "verifyTimeoutMs",
   key: string,
   fallback: number,
   rules: NumberRules,
@@ -534,6 +535,9 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     acpCommand: resolveAcpCommand(overrides),
     forge: resolveForge(overrides),
     automation: resolveBoolean(overrides, "automation", "PI_COFFEE_AUTOMATION", false),
+    testParallelism: resolveNumber(overrides, "testParallelism", "PI_COFFEE_TEST_PARALLELISM",
+      resolveBoolean(overrides, "automation", "PI_COFFEE_AUTOMATION", false) ? 2 : 0,
+      {integer:true,min:0,max:128,description:"0 (disabled) or a parallelism limit up to 128"}),
     autoMaxUsd: resolveNumber(overrides, "autoMaxUsd", "PI_COFFEE_AUTO_MAX_USD", 0,
       { integer: false, min: 0, max: Number.MAX_SAFE_INTEGER, description: "a non-negative dollar limit" }),
     ghBin: overrides.ghBin ?? env("PI_COFFEE_GH_BIN") ?? "gh",
