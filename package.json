@@ -38,9 +38,9 @@
     "release": "node scripts/release.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "proper-lockfile": "^4.1.2",
-    "typebox": "^1.4.4",
+    "typebox": "^1.4.12",
     "zod": "^4.6.7"
   },
   "devDependencies": {
