@@ -83,3 +83,43 @@ test('a fresh tool execution clears a stale provider_wait handoff',()=>fixture(a
  client.emit('event',{type:'tool_execution_start',toolCallId:'t1'});
  assert.equal(rt.meta.handoff,undefined);
 }));
+
+test("repo authorization waits for unlock, times out safely, and rechecks runtime identity",()=>fixture(async(c,rt)=>{
+  c.busyRepos.add(rt.repoIdentity);
+  assert.equal(await c.waitForRepository("s1",0), false);
+  setTimeout(()=>c.busyRepos.clear(),20);
+  assert.equal(await c.waitForRepository("s1",500), true);
+}));
+
+test("budget stops worker, releases locks and blocks new prompts",()=>fixture(async(c,rt,client)=>{
+  rt.meta.schedule={max_tokens:10};
+  client.getState=async()=>({});
+  client.getSessionStats=async()=>({tokens:{total:10},assistantMessages:1});
+  await c.refreshStats(rt,true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(rt.meta.budgetStop,"tokens");
+  assert.equal(rt.meta.handoff.kind,"budget_exhausted");
+  assert.equal(rt.meta.status,"stopped");
+  assert.equal(c.locksList().length,0);
+  await assert.rejects(c.send("s1","again"), /budget|stopped/);
+}));
+
+test("automatic recovery requires a clean pre-tool failure and confirmed shutdown",()=>fixture(async(c,rt,client)=>{
+  rt.meta.schedule={max_retries:1};
+  rt.meta.instructionsSent=1;
+  let resumed=0;
+  c.resume=async(id,opts)=>{assert.equal(client.hasExited,true);assert.equal(id,"s1");assert.ok(opts.prompt);resumed++};
+  await c.failWorker(rt,"provider_timeout");
+  assert.equal(resumed,1);
+  assert.equal(rt.meta.retryCount,1);
+}));
+
+test("no automatic replay after tools ran",()=>fixture(async(c,rt,client)=>{
+  rt.meta.schedule={max_retries:1};
+  rt.meta.instructionsSent=1;
+  client.emit("event",{type:"tool_execution_start",toolCallId:"t"});
+  client.emit("event",{type:"tool_execution_end",toolCallId:"t"});
+  await c.failWorker(rt,"provider_timeout");
+  assert.equal(rt.meta.handoff.safeToTakeOver,true);
+  assert.equal(rt.meta.retryCount,undefined);
+}));

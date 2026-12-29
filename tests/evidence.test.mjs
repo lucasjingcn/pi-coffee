@@ -268,3 +268,14 @@ test("manifest validators never carry raw stdout/stderr", () =>
     assert.equal(manifest.validators[0].stdout, undefined);
     assert.equal(manifest.validators[0].stderr, undefined);
   }));
+
+test("diff annotations, parsers and exact sentinels are redacted, mixed secrets still reject", () =>
+  dataDirFixture(async (dir) => {
+    const diff = '+ denial_tokens: Sequence[str]\n+ token = strconv.ParseInt(value, 10, 64)\n+ token = "fake-token"';
+    const ref = await writeEvidenceBundle(dir, baseInput({ logs: { stdout: "", stderr: "", diff } }));
+    const path = evidenceDir(dir, ref);
+    assert.equal((await readEvidenceManifest(path)).redactions, 3);
+    assert.doesNotMatch(await readFile(join(path, "diff.patch"), "utf8"), /fake-token|Sequence|ParseInt/);
+    await assert.rejects(writeEvidenceBundle(dir, baseInput({ verificationId: "v-0002",
+      logs: { stdout: "", stderr: "", diff: diff + '\n+ password = "not-an-allowed-sentinel"' } })), /secret/i);
+  }));

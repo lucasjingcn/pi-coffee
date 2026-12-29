@@ -307,3 +307,13 @@ It retains dirty worktrees, active or unfinished sessions, abandoned work with n
 checked-out branches, and branches whose ancestry does not prove integration.
 Report retained resources and external checks accurately. When local acceptance is satisfied and
 only authorized external dependencies remain, stop local work and report those dependencies.
+
+## Scheduled dispatch and review
+
+Use pi_spawn.schedule only for authorized deferred work. Reserve shared port, database and cache names
+consistently across jobs. Reuse the scope key, keep each control key private, inspect pi_queue until
+started, then use pi_wait. Cancel only waiting jobs. Never resubmit an interrupted dispatch blindly.
+Preview template commands via pi_queue before using them. An opt-in retry consumes the correction
+and requires authority for the extra model call. A budget stop requires review, not another send.
+Dashboard recommendations and pi_pr watch_ci are advisory. Always verify the current candidate and
+the actual merge checks independently. See docs/reference/scheduling.md.

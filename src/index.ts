@@ -261,6 +261,7 @@ async function handleInternal(req: IncomingMessage, res: ServerResponse, url: UR
   }
 
   const own = (id: unknown): void => {
+    if (workerSid && token && coord.workerSessionForToken(token) !== workerSid) throw new Error("worker token cannot be reused after stop");
     if (workerSid && id !== workerSid) throw new Error("worker token cannot target another session");
   };
 
@@ -338,11 +339,15 @@ async function handleInternal(req: IncomingMessage, res: ServerResponse, url: UR
           return sendJson(res, 400, { error: "sessionId and paths required" });
         }
         own(sessionId);
+        if (!await coord.waitForRepository(sessionId)) return sendJson(res, 423, { error: "repository busy", retryable: true });
+        own(sessionId);
         return sendJson(res, 200, coord.claim(sessionId, paths, mode ?? "rw", repo));
       }
 
       case "/internal/authorize-write": {
         if (typeof body.sessionId !== "string") return sendJson(res, 400, { error: "sessionId required" });
+        own(body.sessionId);
+        if (!await coord.waitForRepository(body.sessionId)) return sendJson(res, 423, { error: "repository busy", retryable: true });
         own(body.sessionId);
         coord.authorizeWrite(body.sessionId);
         return sendJson(res, 200, { ok: true });
@@ -558,7 +563,8 @@ async function main(): Promise<void> {
         for (const item of report.skipped) log(`startup recovery: left ${item.id} alone (${item.reason})`);
         for (const item of report.failed) log(`startup recovery: failed ${item.id} (${item.reason})`);
       })
-      .catch((error) => log("startup recovery error:", error));
+      .catch((error) => log("startup recovery error:", error))
+      .finally(() => coord.startScheduler());
   });
 }
 

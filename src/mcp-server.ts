@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash, randomBytes } from "node:crypto";
+import { scheduleSchema, templates } from "./scheduler.js";
 import { batchInput } from "./batch.js";
 import { workerPricing } from "./cost-evidence.js";
 import { proofState } from "./history-proof.js";
@@ -33,6 +34,8 @@ function compactMeta(m: SessionMeta) {
     id: m.id,
     name: m.name,
     status: m.status,
+    schedule: m.schedule, retry_count: m.retryCount, budget_stop: m.budgetStop,
+    failure_class: m.failureClass, ci: m.ci,
     branch: m.branch,
     worktree: m.worktree,
     model: m.model,
@@ -88,6 +91,8 @@ export function summaryMeta(m: SessionMeta) {
     id: m.id,
     name: m.name,
     status: m.status,
+    schedule: m.schedule, retry_count: m.retryCount, budget_stop: m.budgetStop,
+    failure_class: m.failureClass, ci: m.ci,
     demand_id: m.spec?.demand_id, work_item: m.spec?.work_item,
     purpose: m.spec?.purpose ?? "unspecified",
     outcome: m.outcome ?? "unrecorded",
@@ -173,7 +178,7 @@ export const MCP_TOOL_ORDER = [
   "pi_status", "pi_metrics", "pi_record_cost", "pi_tail", "pi_diff", "pi_list", "pi_report",
   "pi_commit", "pi_verify", "pi_evidence", "pi_review", "pi_batch", "pi_merge", "pi_pr", "pi_push", "pi_exec",
   "pi_answer", "pi_gc", "pi_claim", "pi_release", "pi_locks", "pi_message", "pi_inbox",
-  "pi_board_post", "pi_drain", "pi_board_read", "pi_audit",
+  "pi_board_post", "pi_drain", "pi_board_read", "pi_queue", "pi_audit",
 ] as const;
 
 /** Fail fast when a tool is added/removed/reordered without updating MCP_TOOL_ORDER. */
@@ -221,7 +226,9 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       description:
         "Create an isolated git worktree + branch and start a long-lived pi coding session in it. Returns a one-time control_key; retain it in this chat for later worker writes. It is never shown by list/status/report.",
       inputSchema: {
-        blocked_by: z.array(z.string().min(1)).max(32).optional().describe("Session ids that must already be integrated before this spawn is accepted (dependency gate)"),
+        schedule: scheduleSchema.optional().describe("Opt into persistent, scoped dispatch. Waits for blocked_by, capacity and exclusive resources. Retry disabled by default."),
+        template: z.enum(["node", "go", "python"]).optional().describe("Fixed acceptance command. Preview with pi_queue templates."),
+        blocked_by: z.array(z.string().min(1)).max(32).optional().describe("Session ids that must integrate before startup (wait only with schedule)"),
         task: z.string().optional().describe("Short task label (used in the session/branch name)"),
         repo: z.string().optional().describe("Repository path (defaults to daemon config)"),
         name: z.string().optional(),
@@ -357,7 +364,10 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
         );
       }
 
-      const meta = await coord.spawn({
+      if (args.template && (args.acceptance_command !== undefined || spec?.validators?.length))
+        return errorJson({ error: "template cannot replace acceptance_command or validators" });
+      const request = {
+        schedule: args.schedule,
         task: args.task,
         repo: args.repo,
         name: args.name,
@@ -370,12 +380,14 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
         spec,
         blocked_by: args.blocked_by,
         acceptanceFiles: args.acceptance_files,
-        acceptanceCommand: args.acceptance_command,
+        acceptanceCommand: args.template ? templates[args.template] : args.acceptance_command,
         controlKeyHash: createHash("sha256").update(controlKey).digest("hex"),
         scopeKeyHash: scopeHash,
         controlKey,
         scopeKey,
-      });
+      };
+      if (args.schedule) return json({ ...await coord.enqueue(request), control_key: controlKey, scope_key: scopeKey, warnings });
+      const meta = await coord.spawn(request);
 
       const out: Record<string, unknown> = { ...compactMeta(meta), control_key: controlKey, scope_key: scopeKey };
       if (warnings.length) out.warnings = warnings;
@@ -466,17 +478,17 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       annotations: { readOnlyHint: true },
       title: "Wait for workers",
       description:
-        "Block until all listed sessions settle (until=settled), any worker asks a question (until=question), or a new daemon handoff notice requires attention. Returns concise snapshots by default. " +
+        "Block until all listed sessions settle (until=settled), any worker asks a question (until=question), watched checks change (until=ci), or a new daemon handoff notice requires attention. Returns concise snapshots by default. " +
         "The default wait window is 30000ms; expiry does not stop workers or mean task failure. Keep the wait below the outer script/client/transport deadline with headroom. " +
         "With a 60s outer deadline, use 30000ms and only one blocking wait per codemode script; re-poll in a new codemode call. " +
         "Longer waits (up to 120000ms) require sufficient outer deadline headroom. Use pi_status/pi_list for non-blocking snapshots.",
       inputSchema: {
         session_ids: z.array(z.string()).min(1),
-        until: z.enum(["settled", "question"]).optional(),
+        until: z.enum(["settled", "question", "ci"]).optional(),
         timeout_ms: z.number().int().min(0).max(120_000).optional()
           .describe("Wait window in milliseconds (default 30000; 0 does not wait). Keep below the outer script/client/transport deadline with headroom; use longer windows only when the client supports them."),
         detail: z.enum(["summary", "full"]).optional(),
-        after_notice_ids: z.array(z.string()).optional().describe("Previously consumed handoff notice IDs; new notices wake this wait even if workers are still working"),
+        after_notice_ids: z.array(z.string()).optional().describe("Previously consumed handoff IDs and ci.noticeId values; new notices wake this wait even if workers are still working"),
       },
     },
     async ({ session_ids, until, timeout_ms, detail, after_notice_ids }) => {
@@ -816,11 +828,12 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
         title: z.string().optional(),
         body: z.string().optional().describe("Override the generated evidence summary"),
         label: z.string().optional(),
+        watch_ci: z.boolean().optional().describe("Track exact-head CI changes in status, audit and dashboard"),
       },
     },
-    async ({ session_id, control_key, base, title, body, label }) => {
+    async ({ session_id, control_key, base, title, body, label, watch_ci }) => {
       coord.assertControl(session_id, control_key);
-      return json(await coord.createPr(session_id, { base, title, body, label }));
+      return json(await coord.createPr(session_id, { base, title, body, label, watch_ci }));
     },
   );
 
@@ -1051,6 +1064,28 @@ export function buildServer(coord: Coordinator, codeVersion?: CodeVersionRecord)
       const target = scope_key ? `${createHash("sha256").update(scope_key).digest("hex")}:${board}` : board;
       const entries = latest ? coord.boardLatest(target, key) : coord.boardRead(target, key);
       return json({ entries: scope_key ? entries.map((entry) => ({ ...entry, board })) : entries });
+    },
+  );
+
+  server.registerTool(
+    "pi_queue",
+    {
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      title: "Inspect scheduled workers and acceptance templates",
+      description: "List this scope's queued and dispatched IDs, cancel a waiting job with its control key, or preview acceptance templates.",
+      inputSchema: {
+        action: z.enum(["status","cancel","templates"]).optional(),
+        scope_key: z.string().min(1).optional(), session_id: z.string().optional(), control_key: z.string().optional(),
+      },
+    },
+    async ({ action, scope_key, session_id, control_key }) => {
+      if (action === "templates") return json({ templates });
+      if (!scope_key) return errorJson({ error: "scope_key required" });
+      if (action === "cancel") {
+        if (!session_id || !control_key) return errorJson({ error: "session_id and control_key required" });
+        await coord.cancelQueued(scope_key, session_id, control_key);
+      }
+      return json({ jobs: coord.queueStatus(scope_key, session_id) });
     },
   );
 

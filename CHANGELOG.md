@@ -4,6 +4,21 @@ All notable changes to pi-coffee are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- Opt-in persistent scheduling, dependency gates, priority and exclusive resource reservations.
+- Per-worker token, dollar and turn limits, classified interruptions and optional single retry.
+- Scoped queue inspection and cancellation, three acceptance templates and CI change tracking.
+- Dashboard review inbox with task, purpose and model breakdowns of outcomes and known costs.
+
+### Fixed
+
+- Worker write authorization and claims wait briefly for repository verification.
+- Recognized parser expressions, type annotations and exact test sentinels in diffs are redacted
+  without discarding the verification. Other suspected credentials still follow the configured policy.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

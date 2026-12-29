@@ -54,6 +54,13 @@ type IntegrationView = Pick<IntegrationRecord,
   "targetBranch" | "previousTargetSha" | "mergedSha" | "integratedAt">;
 
 interface SessionSummary {
+  next?: string;
+  priority?: number;
+  ci?: string;
+  failure?: string;
+  budgetStop?: string;
+  retries?: number;
+  taskType: string;
   id: string;
   name: string;
   status: string;
@@ -163,8 +170,27 @@ function integrationView(meta: SessionMeta): IntegrationView | null {
   };
 }
 
+function nextAction(meta: SessionMeta): [number, string] | undefined {
+  if (meta.status === "error" && meta.shutdownUnconfirmed) return [0, "Confirm shutdown"];
+  if (meta.outcome) return;
+  if (meta.pendingQuestions.length) return [1, "Answer worker"];
+  if (meta.budgetStop) return [2, "Review budget stop"];
+  if (meta.handoff?.safeToTakeOver || meta.status === "error") return [2, "Inspect handoff"];
+  if (meta.ci && ["failed","stale","unavailable"].includes(meta.ci.state)) return [3, "Check CI"];
+  if (meta.status !== "idle") return;
+  if (meta.integration || meta.reviewAcceptance) return [4, "Record outcome"];
+  if (meta.verification && !meta.verification.passed) return [4, "Inspect failed checks"];
+  if (meta.verification?.passed && meta.candidateReview?.verificationId === meta.verification.id) return [5, "Check delivery"];
+  if (meta.verification?.passed) return [5, "Review candidate"];
+  if (meta.lastText || meta.handoff?.kind === "awaiting_acceptance") return [6, "Review report"];
+}
+
 function summarize(meta: SessionMeta): SessionSummary {
+  const action = nextAction(meta);
   const summary: SessionSummary = {
+    next: action?.[1], priority: action?.[0], ci: meta.ci?.state,
+    failure: meta.failureClass, retries: meta.retryCount, budgetStop: meta.budgetStop,
+    taskType: meta.spec?.task_type ?? "unspecified",
     id: meta.id,
     name: meta.name,
     status: meta.status,
@@ -305,6 +331,8 @@ const CLIENT_SCRIPT = `
   function proof(session) {
     var parts = [session.outcome, session.verified ? "verified" : "unverified"];
     if (session.reviewAccepted) parts.push("review-accepted");
+    if (session.ci) parts.push("CI " + session.ci);
+    if (session.failure) parts.push(session.failure);
     if (session.integrated) parts.push("integrated");
     if (session.pendingQuestions > 0) parts.push(session.pendingQuestions + " question(s)");
     return parts.join(" | ");
@@ -322,11 +350,64 @@ const CLIENT_SCRIPT = `
     tr.appendChild(cell(session.turns, "num"));
     tr.appendChild(cell(session.branch, "id"));
     tr.appendChild(cell(proof(session)));
+    tr.tabIndex = 0;
+    tr.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(session.id); }
+    });
     tr.addEventListener("click", function () { select(session.id); });
     return tr;
   }
 
+  let current = [];
+  const filter = document.getElementById("filter");
+  const inbox = document.getElementById("review");
+  const groups = document.getElementById("groups");
+  const counter = document.getElementById("counts");
+  function matches(s) {
+    const query = filter.value.trim().toLowerCase();
+    return [s.id,s.name,s.branch,s.status,s.model,s.taskType,s.purpose,s.next,s.ci,s.failure].join(" ").toLowerCase().includes(query);
+  }
+
+  function summarizeRows(rows) {
+    const done = rows.filter(s => s.outcome !== "unrecorded" && s.outcome !== "handed_off");
+    const first = done.filter(s => s.outcome === "success_first").length;
+    const second = done.filter(s => s.outcome === "success_second").length;
+    const known = rows.filter(s => typeof s.cost === "number");
+    const total = known.reduce((sum, s) => sum + s.cost, 0);
+    return [rows.length, done.length, first, second, done.length - first - second,
+      known.length ? cost(total) : "n/a", rows.length - known.length];
+  }
+
   function render(sessions) {
+    current = sessions;
+    sessions = sessions.filter(matches);
+    const tasks = sessions.filter(s => s.next).sort((a,b) => a.priority-b.priority || a.lastActivity-b.lastActivity);
+    const focus = document.activeElement?.dataset?.worker;
+    inbox.replaceChildren();
+    for (const s of tasks) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.worker = s.id;
+      button.textContent = s.id + "  ·  " + s.next + "  ·  " + s.name;
+      button.addEventListener("click", () => select(s.id));
+      inbox.append(button);
+      if (focus === s.id) button.focus({ preventScroll: true });
+    }
+    if (!tasks.length) inbox.textContent = "Nothing needs review.";
+    counter.textContent = tasks.length + " to review · " + sessions.length + " sessions";
+    groups.replaceChildren();
+    const field = document.getElementById("groupBy").value;
+    const by = new Map();
+    for (const s of sessions) {
+      const key = s[field] || "unspecified";
+      if (!by.has(key)) by.set(key, []);
+      by.get(key).push(s);
+    }
+    for (const [name,rows] of [["All",sessions], ...by]) {
+      const tr = document.createElement("tr");
+      tr.append(cell(name), ...summarizeRows(rows).map(value => cell(value, "num")));
+      groups.append(tr);
+    }
     tbody.textContent = "";
     if (!sessions.length) {
       var empty = document.createElement("tr");
@@ -337,8 +418,14 @@ const CLIENT_SCRIPT = `
       return;
     }
     for (var i = 0; i < sessions.length; i++) tbody.appendChild(row(sessions[i]));
+    for (const body of [groups,tbody]) {
+      const heads = body.closest("table").querySelectorAll("th");
+      for (const row of body.rows) for (const cell of row.cells) cell.dataset.label = heads[cell.cellIndex].textContent;
+    }
   }
 
+  filter.addEventListener("input", () => render(current));
+  document.getElementById("groupBy").addEventListener("change", () => render(current));
   function getJson(path) {
     return fetch(path, { headers: { accept: "application/json" }, cache: "no-store" }).then(function (response) {
       if (!response.ok) throw new Error(path + " -> " + response.status);
@@ -349,9 +436,12 @@ const CLIENT_SCRIPT = `
   function select(id) {
     selected = id;
     panel.hidden = false;
+    document.getElementById("detail-title").textContent = "Evidence · " + id;
+    panel.scrollIntoView({ block: "nearest" });
     output.textContent = "loading " + id + " ...";
     var base = "/dashboard/api/sessions/" + encodeURIComponent(id);
-    Promise.all([getJson(base), getJson(base + "/diff"), getJson(base + "/tail?max=20")]).then(function (parts) {
+    const read = path => getJson(path).catch(() => ({ unavailable: true }));
+    Promise.all([getJson(base), read(base + "/diff"), read(base + "/tail?max=20")]).then(function (parts) {
       if (selected !== id) return;
       output.textContent = JSON.stringify({ session: parts[0], diff: parts[1], tail: parts[2] }, null, 2);
     }).catch(function (error) {
@@ -419,7 +509,29 @@ function renderPage(sessions: SessionSummary[], nonce: string, actions: boolean)
   td.num { text-align: right; }
   td.id { color: #9ecbff; }
   td.empty { text-align: center; color: #8b949e; }
-  tbody tr { cursor: pointer; }
+  #sessions tr { cursor: pointer; }
+  body { max-width: 1500px; margin: auto; }
+  header, .toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+  .scroll { overflow:auto; }
+  details, #review { margin:12px 0; padding:14px; border:1px solid #303943; border-radius:10px; background:#151c22; }
+  summary { cursor:pointer; font-weight:600; color:#9ecbff; }
+  button, input, select { color:inherit; background:#101418; border:1px solid #405367; border-radius:6px; padding:10px; font:inherit; max-width:100%; }
+  button { cursor:pointer; text-align:left; overflow-wrap:anywhere; }
+  button:hover, button:focus-visible { border-color:#65dcbb; }
+  #review { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr)); gap:8px; max-height:260px; overflow:auto; }
+  #counts { color:#65dcbb; }
+  h2 { font-size:16px; }
+  #detail-body { max-height:50vh; }
+  @media (max-width: 640px) {
+    body { padding:12px; }
+    .toolbar label, #filter { width:100%; }
+    thead { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden; }
+    table, tbody { display:block; }
+    tbody tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:8px 0; border-bottom:1px solid #405367; }
+    tbody td, tbody td.num { text-align:left; border:0; overflow-wrap:anywhere; }
+    tbody td:first-child, #sessions td:last-child { grid-column:1 / -1; color:#65dcbb; }
+    tbody td[data-label]::before { content:attr(data-label); display:block; color:#9caeba; font-size:12px; }
+  }
   tbody tr:hover { background: #171e26; }
   #detail { margin-top: 24px; }
   pre { margin: 0; padding: 12px; overflow-x: auto; background: #0b0f13; border: 1px solid #212a33; border-radius: 6px; }
@@ -431,6 +543,15 @@ function renderPage(sessions: SessionSummary[], nonce: string, actions: boolean)
   <h1>pi-coffee orchestrator console</h1>
   <span class="muted">${actions ? "actions enabled" : "read-only"}</span>
 </header>
+<div class="toolbar"><strong id="counts">Review inbox</strong>
+<label>Filter <input id="filter" type="search" placeholder="Session, task, CI or model"></label></div>
+<div id="review" aria-label="Review inbox"></div>
+<details open><summary>Quality and worker cost</summary>
+<p><label>Group by <select id="groupBy"><option value="taskType">Task</option><option value="purpose">Purpose</option><option value="model">Model</option></select></label></p>
+<div class="scroll"><table><thead><tr><th>Group</th><th>Sessions</th><th>Finished</th><th>First pass</th><th>Second pass</th><th>Taken over / abandoned</th><th>Known USD</th><th>Unpriced</th></tr></thead><tbody id="groups"></tbody></table></div>
+<p class="muted">Finished excludes pending and jointly handed-off work. USD excludes unpriced sessions and orchestrator usage.</p></details>
+<details><summary>Acceptance templates</summary><p>Choose a fixed command with pi_spawn.template. Review it before dispatch. Custom validators take precedence only when you omit the template.</p>
+<p>node · npm test &nbsp; go · go test ./... &nbsp; python · python3 -m unittest discover</p></details>
 ${actions ? `<section id="actions">
   <h2>Actions</h2>
   <p class="muted">Token stays in this tab's sessionStorage. Every action is audited.</p>
@@ -446,7 +567,7 @@ ${actions ? `<section id="actions">
   <button id="act-run">Run</button>
   <pre id="act-result"></pre>
 </section>` : ""}
-<table>
+<div class="scroll"><table>
   <thead>
     <tr>
       <th>session</th><th>name</th><th>status</th><th>purpose</th><th>model</th>
@@ -456,7 +577,7 @@ ${actions ? `<section id="actions">
   <tbody id="sessions">
 ${body}
   </tbody>
-</table>
+</table></div>
 <section id="detail" hidden>
   <h2 id="detail-title">Session detail</h2>
   <pre id="detail-body"></pre>

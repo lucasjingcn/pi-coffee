@@ -121,6 +121,9 @@ export class GhClient implements ForgeClient {
     const result = await this.runner(args, { cwd: repo, env: this.env() });
     // gh explicitly distinguishes an empty required set from failure to read checks.
     if (result.code === 1 && /^no required checks reported on the .* branch\s*$/i.test(result.stderr.trim())) return [];
+    if (result.code === 8) throw new Error("required PR checks pending, failed or unavailable: checks still pending");
+    if (result.code === 1 && /"bucket"\s*:\s*"(fail|cancel)"/.test(result.stdout))
+      throw new Error("required PR checks pending, failed or unavailable: checks failed explicitly");
     if (result.code !== 0) throw new Error("required PR checks pending, failed or unavailable");
     const checks: unknown = JSON.parse(result.stdout);
     if (!Array.isArray(checks) || checks.some(c => typeof c?.name !== "string" || c.bucket !== "pass")) {

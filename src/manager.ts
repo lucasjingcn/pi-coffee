@@ -1,3 +1,5 @@
+import { JobStore, budgetReason, classifyFailure, digest, scheduleSchema, type Schedule } from "./scheduler.js";
+import { observeCi, type CiWatch } from "./ci-watch.js";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, createReadStream, readdirSync, statSync } from "node:fs";
@@ -111,7 +113,7 @@ export type SessionStatus = "starting" | "idle" | "working" | "error" | "stoppin
 
 export type Outcome = "handed_off" | "success_first" | "success_second" | "taken_over" | "abandoned";
 
-export const HANDOFF_KINDS = ["provider_wait", "provider_timeout", "provider_error", "worker_exited", "shutdown_failed", "recovery_failed", "awaiting_acceptance", "owner_timeout"] as const;
+export const HANDOFF_KINDS = ["budget_exhausted", "provider_wait", "provider_timeout", "provider_error", "worker_exited", "shutdown_failed", "recovery_failed", "awaiting_acceptance", "owner_timeout"] as const;
 interface WorkerHandoff {
   id: string;
   kind: typeof HANDOFF_KINDS[number];
@@ -122,6 +124,12 @@ interface WorkerHandoff {
 }
 
 export interface SessionMeta {
+  schedule?: Schedule;
+  failureClass?: ReturnType<typeof classifyFailure> | "timeout" | "budget" | "shutdown" | "process";
+  budgetStop?: string;
+  retryCount?: number;
+  ranTool?: boolean;
+  ci?: CiWatch;
   id: string;
   name: string;
   repo: string;
@@ -197,6 +205,8 @@ interface Runtime {
   lastProgressAt?: number;
   activeTools?: Set<string>;
   providerFailed?: boolean;
+  cancelRecovery?: boolean;
+  recovering?: boolean;
   stopping?: Promise<void>;
   meta: SessionMeta;
   client: WorkerTransport;
@@ -221,7 +231,9 @@ export interface TailResult {
   truncatedBefore: boolean;
 }
 
-interface SpawnOptions {
+export interface SpawnOptions {
+  reservedId?: string;
+  schedule?: Schedule;
   task?: string;
   repo?: string;
   name?: string;
@@ -345,6 +357,7 @@ export class Coordinator {
 
   constructor(config: Config) {
     this.config = config;
+    this.queue = new JobStore(config.dataDir);
     this.vault = new ControlVault(config.dataDir);
     this.store = new StateStore(join(config.dataDir, "state.json"));
     this.audit = new AuditLog({ dir: join(config.dataDir, "audit"), maxBytes: config.auditMaxMb * 1024 * 1024 });
@@ -401,6 +414,8 @@ export class Coordinator {
     await mkdir(join(this.config.dataDir, "sessions"), { recursive: true });
     await mkdir(this.config.workspaceRoot, { recursive: true });
     await this.load();
+    this.queue.load(new Set(this.history.map(m => m.id)));
+    for (const job of this.queue.jobs.values()) this.counter = Math.max(this.counter, Number(job.id.slice(1)));
     // Decide the auto-recovery set before any sweep: a session that is about to
     // come back must not have its worktree or transcript cleaned underneath it.
     await this.planStartupRecovery();
@@ -1455,6 +1470,139 @@ export class Coordinator {
   // Sessions: lifecycle
   // -------------------------------------------------------------------------
 
+  private readonly queue: JobStore;
+  private queueTimer?: NodeJS.Timeout;
+  private dispatchTask?: Promise<void>;
+  private watchTask?: Promise<void>;
+  private nextWatch = 0;
+  private readonly allocating = new Set<string>();
+  private readonly resuming = new Set<string>();
+
+  startScheduler() {
+    if (this.queueTimer) return;
+    this.queueTimer = setInterval(() => {
+      if (this.draining) return;
+      if (!this.dispatchTask) this.dispatchTask = this.dispatchQueued()
+        .catch(() => logLine("pi-coffee", "queue dispatch failed; inspect queue storage"))
+        .finally(() => { this.dispatchTask = undefined; });
+      if (!this.watchTask && Date.now() >= this.nextWatch) {
+        this.nextWatch = Date.now() + 30000;
+        this.watchTask = this.pollCi().catch(() => logLine("pi-coffee", "CI observation failed"))
+          .finally(() => { this.watchTask = undefined; });
+      }
+    }, 1000);
+    this.queueTimer.unref();
+  }
+
+  async pollCi() {
+    for (const { meta } of this.runtimes.values()) {
+      const ci = meta.ci;
+      if (this.draining || !ci || meta.outcome || meta.status === "stopped" || ["closed", "stale"].includes(ci.state)) continue;
+      const state = await observeCi(this.gh, meta);
+      if (meta.ci !== ci || state === ci.state || meta.outcome || this.draining || this.runtimes.get(meta.id)?.meta !== meta) continue;
+      if (meta.verification?.id !== meta.pr?.verificationId && state !== "stale") continue;
+      meta.ci = { ...ci, state, noticeId: randomBytes(12).toString("hex"), changedAt: Date.now(), changes: ci.changes + 1 };
+      this.auditBestEffort("orchestrator", "ci_feedback", meta.id, { state, head: ci.head });
+      this.notifyWaiters();
+      this.scheduleSave();
+    }
+  }
+
+  async enqueue(opts: SpawnOptions) {
+    this.assertNotDraining("queue");
+    const { controlKey, scopeKey } = opts;
+    if (!controlKey || !scopeKey || !opts.schedule) throw new Error("queue requires credentials and schedule");
+    // Reconfiguration during a restart must not redirect a queued task to
+    // a different default checkout or model. Resolve the named ref at dispatch.
+    opts = { ...opts, repo: opts.repo ?? this.config.defaultRepo, baseRef: opts.baseRef ?? this.config.defaultBaseRef,
+      model: opts.model ?? this.config.model, provider: opts.provider ?? this.config.provider,
+      thinking: opts.thinking ?? this.config.thinking, schedule: scheduleSchema.parse(opts.schedule),
+      controlKeyHash: digest(controlKey), scopeKeyHash: digest(scopeKey) };
+    if ((opts.spec?.runner?.kind ?? this.config.runner) === "acp" &&
+        (opts.schedule?.max_tokens || opts.schedule?.max_usd || opts.schedule?.max_turns || opts.schedule?.max_retries))
+      throw new Error("ACP does not support budgets or auto-resume");
+    if (this.queue.pending().length >= 256) throw new Error("queue is full");
+    for (const dep of opts.blocked_by ?? []) {
+      const scope = this.queue.jobs.get(dep)?.scope ?? this.mergedHistory().find(m => m.id === dep)?.scopeKeyHash;
+      if (scope !== opts.scopeKeyHash) throw new Error("unknown dependency in this scope");
+    }
+    const id = this.nextId();
+    await this.flush();
+    await this.vault.save(id, controlKey, scopeKey);
+    try {
+      this.assertNotDraining("queue");
+      if (this.queue.pending().length >= 256) throw new Error("queue is full");
+      this.queue.add(id, opts);
+    } catch (error) { await this.vault.remove(id); throw error; }
+    this.auditBestEffort("orchestrator", "enqueue", id, {});
+    return { id, state: "waiting", schedule: opts.schedule };
+  }
+
+  queueStatus(scopeKey: string, id?: string) { return this.queue.list(scopeKey, id); }
+
+  async cancelQueued(scopeKey: string, id: string, controlKey: string) {
+    const job = this.queue.jobs.get(id);
+    if (!job || job.scope !== digest(scopeKey) || job.control !== digest(controlKey)) throw new Error("invalid queue credentials");
+    if (job.state !== "waiting") throw new Error("only a waiting job can be cancelled");
+    this.queue.finish(job, "cancelled");
+    await this.vault.remove(id);
+    this.auditBestEffort("orchestrator", "queue_cancel", id, {});
+  }
+
+  private resourcesBusy(resources: string[]) {
+    if (!resources.length) return false;
+    return resources.some(r => this.allocating.has(r)) || this.mergedHistory().some(m =>
+      (m.shutdownUnconfirmed || !["stopped", "error"].includes(m.status)) && m.schedule?.resources?.some(r => resources.includes(r)));
+  }
+
+  async dispatchQueued() {
+    for (const job of this.queue.pending()) {
+      if (this.draining || this.activeCount() + this.reserved >= this.config.maxSessions) break;
+      if (this.queue.jobs.get(job.id) !== job) continue;
+      const opts = job.options;
+      const deps = (opts?.blocked_by ?? []).map(id => {
+        const meta = this.mergedHistory().find(m => m.id === id);
+        if (meta && meta.scopeKeyHash === job.scope) return this.dependencySatisfied(meta);
+        const state = this.queue.jobs.get(id)?.state;
+        return { satisfied: false, failed: state !== "waiting" && state !== "dispatching" };
+      });
+      const wait = deps.some(d => d.failed) ? "dependency_failed" : deps.some(d => !d.satisfied) ? "dependency"
+        : this.resourcesBusy(opts?.schedule?.resources ?? []) ? "resource" : undefined;
+      if (wait) {
+        if (job.reason !== wait) this.queue.save({ ...job, reason: wait });
+        continue;
+      }
+      const keys = await this.vault.read(job.id).catch(() => undefined);
+      if (this.queue.jobs.get(job.id) !== job || this.draining) continue;
+      this.queue.save({ ...job, state: "dispatching" });
+      try {
+        const request = this.queue.verify(job, keys);
+        await this.spawn(request);
+      } catch (error) {
+        const busy = /^(max sessions reached|repository is verifying|scope conflicts|resource busy|acceptance files conflict|daemon is draining)/.test((error as Error).message);
+        if (busy && !this.runtimes.has(job.id)) this.queue.save({ ...job, reason: "busy" });
+        else {
+          this.queue.finish(job, "needs_review", "dispatch_failed");
+          this.auditBestEffort("orchestrator", "dispatch_failed", job.id, {});
+          if (!this.runtimes.has(job.id)) await this.vault.remove(job.id);
+        }
+        continue;
+      }
+      this.queue.finish(job, "started");
+    }
+  }
+
+  async waitForRepository(id: string, timeoutMs = 6000) {
+    const rt = this.runtimes.get(id);
+    if (!rt) return true; // Manual lock claimants have no worker process.
+    const deadline = Date.now() + timeoutMs;
+    while (this.busyRepos.has(rt.repoIdentity)) {
+      if (Date.now() >= deadline) return false;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return this.runtimes.get(id) === rt && !rt.stopping;
+  }
+
   private nextId(): string {
     if (this.counter >= Number.MAX_SAFE_INTEGER) {
       throw new Error("session id space exhausted");
@@ -1498,14 +1646,18 @@ export class Coordinator {
     // concurrent spawns cannot both pass the cap check and oversubscribe the
     // daemon. The slot is transferred to the runtime once it is registered;
     // until then, every failure path releases it here.
+    const resources = opts.schedule?.resources ?? [];
+    if (this.resourcesBusy(resources)) throw new Error("resource busy");
     this.reserveSlot();
+    for (const key of resources) this.allocating.add(key);
     const slot = { transferred: false };
     let dispatchIdentity: string | undefined;
     try {
       const repo = opts.repo ?? this.config.defaultRepo;
       if (repo && existsSync(repo)) {
-        dispatchIdentity = resolveRepoIdentity(repo);
-        this.assertRepoAvailable(dispatchIdentity);
+        const identity = resolveRepoIdentity(repo);
+        this.assertRepoAvailable(identity);
+        dispatchIdentity = identity;
         this.dispatchingRepos.set(dispatchIdentity, (this.dispatchingRepos.get(dispatchIdentity) ?? 0) + 1);
       }
       return await this.spawnSession(opts, slot);
@@ -1515,6 +1667,7 @@ export class Coordinator {
         if (remaining > 0) this.dispatchingRepos.set(dispatchIdentity, remaining);
         else this.dispatchingRepos.delete(dispatchIdentity);
       }
+      for (const key of resources) this.allocating.delete(key);
       if (!slot.transferred) this.releaseReservation();
     }
   }
@@ -1545,7 +1698,7 @@ export class Coordinator {
       );
     }
 
-    const id = this.nextId();
+    const id = opts.reservedId ?? this.nextId();
     const name = opts.name ?? `${id}-${(opts.task ?? "task").slice(0, 40)}`;
     const branch = opts.branch ?? `pi/${id}`;
     const dir = join(this.config.workspaceRoot, id);
@@ -1606,6 +1759,7 @@ export class Coordinator {
 
     const meta: SessionMeta = {
       id,
+      schedule: opts.schedule,
       name,
       repo,
       worktree: wt.dir,
@@ -1815,7 +1969,13 @@ export class Coordinator {
 
     // Same slot discipline as spawn: reserve before the first await so two
     // concurrent resumes cannot both pass the cap check.
+    if (this.resuming.has(id)) throw new Error("resume already in progress");
+    if (budgetReason(entry)) throw new Error("worker budget exhausted");
+    const resources = entry.schedule?.resources ?? [];
+    if (this.resourcesBusy(resources)) throw new Error("resource busy");
     this.reserveSlot();
+    for (const key of resources) this.allocating.add(key);
+    this.resuming.add(id);
     const slot = { transferred: false };
     let dispatchIdentity: string | undefined;
     try {
@@ -1828,11 +1988,13 @@ export class Coordinator {
       const resumed = await this.resumeSession(entry, transcript, repoIdentity, opts, slot);
       return resumed;
     } finally {
+      this.resuming.delete(id);
       if (dispatchIdentity) {
         const remaining = (this.dispatchingRepos.get(dispatchIdentity) ?? 0) - 1;
         if (remaining > 0) this.dispatchingRepos.set(dispatchIdentity, remaining);
         else this.dispatchingRepos.delete(dispatchIdentity);
       }
+      for (const key of resources) this.allocating.delete(key);
       if (!slot.transferred) this.releaseReservation();
     }
   }
@@ -2029,6 +2191,7 @@ export class Coordinator {
           }
           break;
         case "tool_execution_start":
+          rt.meta.ranTool = true;
           (rt.activeTools ??= new Set()).add(event.toolCallId);
           rt.lastProgressAt = Date.now();
           // A worker that starts executing a tool is demonstrably active again;
@@ -2045,6 +2208,7 @@ export class Coordinator {
         case "auto_retry_end":
           if (event.success === false) {
             rt.providerFailed = true;
+            if (event.finalError) rt.meta.failureClass = classifyFailure(String(event.finalError));
             void this.failWorker(rt, "provider_error");
           }
           break;
@@ -2052,12 +2216,14 @@ export class Coordinator {
           const msg = event.message;
           if (msg?.role === "assistant") {
             rt.providerFailed = msg.stopReason === "error" || msg.stopReason === "aborted";
+            if (rt.providerFailed) rt.meta.failureClass = msg.stopReason === "aborted" ? "unknown" : classifyFailure(String(msg.errorMessage ?? ""));
             if (!rt.providerFailed) rt.lastProgressAt = Date.now();
             const text = textOf(msg);
             if (text) rt.meta.lastText = text;
           }
           // A long turn must not hide turns/tokens until agent_settled.
-          this.refreshRunningStats(rt);
+          if (rt.meta.schedule) void this.refreshStats(rt, true);
+          else this.refreshRunningStats(rt);
           break;
         }
         case "entry_appended":
@@ -2094,6 +2260,7 @@ export class Coordinator {
     });
     rt.client.on("exit", () => {
       if (rt.meta.status !== "stopped" && !rt.stopping) {
+        rt.meta.failureClass = "process";
         rt.meta.status = "error";
         rt.meta.error = "pi rpc exited";
       }
@@ -2122,7 +2289,7 @@ export class Coordinator {
     this.healthChecking = true;
     try {
       for (const rt of this.runtimes.values()) {
-        if (rt.stopping || rt.meta.outcome !== undefined || rt.meta.pendingQuestions.length) continue;
+        if (rt.recovering || rt.stopping || rt.meta.outcome !== undefined || rt.meta.pendingQuestions.length) continue;
         if (rt.meta.status === "working" && !rt.activeTools?.size) {
           const quiet = now - (rt.lastProgressAt ?? rt.meta.lastActivity);
           if (quiet >= this.config.workerStallMs) await this.failWorker(rt, "provider_timeout");
@@ -2136,15 +2303,54 @@ export class Coordinator {
   }
 
   private async failWorker(rt: Runtime, reason: WorkerHandoff["kind"]): Promise<void> {
+    if (rt.recovering || rt.stopping || rt.meta.status === "stopped") return;
+    const m = rt.meta;
+    if (reason === "provider_timeout") m.failureClass = "timeout";
+    if (reason === "budget_exhausted") m.failureClass = "budget";
+    const retry = !!m.schedule?.max_retries && !m.retryCount && !rt.meta.ranTool && !m.pendingQuestions.length &&
+      !m.outcome && !m.verification && !m.pr && !m.integration && m.instructionsSent === 1 &&
+      (reason === "provider_timeout" || (reason === "provider_error" && ["transient","rate_limit"].includes(m.failureClass ?? "")));
+    rt.recovering = true;
     try {
-      await this.stop(rt.meta.id, { preserveWorktree: true });
+      if (retry && !this.draining) {
+        const progress = rt.lastProgressAt;
+        await new Promise(resolve => setTimeout(resolve, m.failureClass === "rate_limit" ? 5000 : 1500));
+        if (this.runtimes.get(m.id) !== rt || rt.stopping || m.status !== "working" || m.outcome ||
+            rt.meta.ranTool || m.pendingQuestions.length || rt.lastProgressAt !== progress) return;
+        await this.refreshStats(rt, true);
+        if (m.budgetStop) {
+          reason = "budget_exhausted";
+          m.failureClass = "budget";
+        } else if (rt.cancelRecovery || m.status !== "working" || m.outcome || rt.meta.ranTool ||
+                   m.pendingQuestions.length || rt.lastProgressAt !== progress) return;
+      }
+      if (rt.stopping || this.runtimes.get(m.id) !== rt || (m.status as string) === "stopped") return;
+      await this.stop(m.id, { preserveWorktree: true }, true);
+      if (retry && !rt.cancelRecovery && !this.draining && !m.shutdownUnconfirmed && !budgetReason(m) && !m.outcome &&
+          !rt.meta.ranTool && m.instructionsSent === 1 && this.runtimes.get(m.id) === rt) {
+        m.retryCount = 1;
+        try {
+          await this.flush();
+          if (!rt.cancelRecovery && !this.draining && this.runtimes.get(m.id) === rt) {
+            await this.resume(m.id, { prompt: "Continue the original task after a transient provider interruption. Check current state first. Never repeat an external action." });
+            return;
+          }
+        } catch {
+          if (this.runtimes.get(m.id) !== rt) return;
+          reason = "recovery_failed";
+        }
+      }
       this.publishHandoff(rt, reason, true);
       this.archive(rt.meta);
       this.scheduleSave();
     } catch {
       rt.meta.status = "error";
+      rt.meta.failureClass = "shutdown";
       rt.meta.error = "worker shutdown could not be confirmed; locks retained";
       this.publishHandoff(rt, "shutdown_failed", false);
+    } finally {
+      rt.recovering = false;
+      if (m.budgetStop && m.status === "working" && !rt.stopping) void this.failWorker(rt, "budget_exhausted");
     }
   }
 
@@ -2179,10 +2385,23 @@ export class Coordinator {
         rt.meta.context = stats.contextUsage;
         rt.meta.turns = stats.assistantMessages ?? rt.meta.turns;
         rt.meta.statsAt = Date.now();
+        this.enforceBudget(rt);
       }
     } catch {
-      /* ignore */
+      if (includeCost) this.enforceBudget(rt, true);
     }
+  }
+
+  private enforceBudget(rt: Runtime, unavailable = false) {
+    const m = rt.meta, limits = m.schedule;
+    if (!limits || m.outcome || rt.stopping || !["idle","working"].includes(m.status) || this.runtimes.get(m.id) !== rt) return;
+    const noTokens = !m.tokens || ![m.tokens.total, m.tokens.input, m.tokens.output].some(Number.isFinite);
+    const missing = (limits.max_tokens && noTokens) || (limits.max_turns && !Number.isFinite(m.turns)) ||
+      (limits.max_usd && !Number.isFinite(m.cost) && noTokens);
+    const reason = budgetReason(m) ?? ((missing || unavailable) && (limits.max_tokens || limits.max_usd || limits.max_turns) ? "stats_unavailable" : undefined);
+    if (!reason) return;
+    m.budgetStop = reason;
+    void this.failWorker(rt, "budget_exhausted");
   }
 
   /**
@@ -2484,6 +2703,7 @@ export class Coordinator {
     const rt = this.get(id);
     this.assertRepoAvailable(rt.repoIdentity);
     this.assertUnfinished(rt);
+    if (rt.recovering || budgetReason(rt.meta)) throw new Error("worker recovering or budget exhausted");
     // Delivery stays synchronous up to the RPC await: the audit entry is queued
     // before dispatch without adding a hop to the instruction path.
     this.auditBestEffort("orchestrator", "send", id, { mode, chars: message.length });
@@ -2512,6 +2732,7 @@ export class Coordinator {
       rt.lastProgressAt = Date.now();
       rt.meta.handoff = undefined;
       rt.providerFailed = false;
+      rt.meta.failureClass = undefined;
     }
     rt.meta.status = "working"; // Reserve the pending instruction before the first RPC await.
     try {
@@ -2541,18 +2762,20 @@ export class Coordinator {
     this.notifyWaiters();
   }
 
-  async wait(ids: string[], until: "settled" | "idle" | "question", timeoutMs: number, afterNoticeIds: string[] = []): Promise<WaitResult> {
+  async wait(ids: string[], until: "settled" | "idle" | "question" | "ci", timeoutMs: number, afterNoticeIds: string[] = []): Promise<WaitResult> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const sessions = ids.map((id) => this.snapshot(id));
-      const done =
-        until === "question"
+      const done = until === "ci"
+        ? sessions.some(s => s.ci?.noticeId && !afterNoticeIds.includes(s.ci.noticeId))
+        : until === "question"
           ? sessions.some((s) => s.pendingQuestions.length > 0)
           : sessions.every((s) => s.status !== "working" && s.status !== "starting" && s.status !== "stopping");
       const terminal = sessions.some((s) => s.status === "error" || s.status === "stopped");
 
       const attention = sessions.some((s) => s.handoff && !afterNoticeIds.includes(s.handoff.id));
-      if (done || terminal || attention) {
+      const recovering = ids.some(id => this.runtimes.get(id)?.recovering);
+      if (attention || ((done || terminal) && !recovering)) {
         // Make sure fresh cost/context is reflected in the returned snapshot.
         await Promise.all(sessions.filter((s) => this.runtimes.has(s.id) && s.status !== "stopped").map((s) => this.refreshStats(this.get(s.id), true)));
         return { sessions: ids.map((id) => this.snapshot(id)), timedOut: false };
@@ -2915,7 +3138,7 @@ export class Coordinator {
   /** Create (or reuse) a pull request for a verified worker branch. */
   async createPr(
     id: string,
-    opts: { base?: string; title?: string; body?: string; label?: string } = {},
+    opts: { base?: string; title?: string; body?: string; label?: string; watch_ci?: boolean } = {},
   ): Promise<Record<string, unknown>> {
     const rt = this.get(id);
     this.assertUnfinished(rt);
@@ -2934,12 +3157,20 @@ export class Coordinator {
       await pushBranch(rt.meta.repo, this.config.forge === "gitea" ? this.config.giteaRemote : this.config.ghRemote, rt.meta.branch);
       const existing = await this.gh.findPr(rt.meta.repo, rt.meta.branch, base);
       const evidence = this.renderPrBody(rt, proof);
+      const setWatch = () => {
+        if (opts.watch_ci === false || rt.meta.ci?.head !== proof.workerSha || rt.meta.ci?.state === "stale" || rt.meta.ci?.state === "closed") rt.meta.ci = undefined;
+        if (opts.watch_ci && !rt.meta.ci) {
+          rt.meta.ci = { head: proof.workerSha, state: "watching", changedAt: Date.now(), changes: 0 };
+          this.nextWatch = 0;
+        }
+      };
       const binding = { base, head: proof.workerSha, verificationId: proof.id, targetSha: proof.targetSha };
       if (existing) {
         const view = await checkedPr(this.gh, rt.meta.repo, existing, rt.meta.branch, proof);
         if (view.state !== "OPEN" || view.body === undefined) throw new Error("open PR and readable body required");
         await this.gh.updateEvidence(rt.meta.repo, existing.number, view.body, evidence);
         rt.meta.pr = { ...existing, ...binding };
+        setWatch();
         this.scheduleSave();
         await this.auditStrict("orchestrator", "pr", id, { number: existing.number, reused: true });
         return { created: false, pr: rt.meta.pr };
@@ -2955,6 +3186,7 @@ export class Coordinator {
       if (view.state !== "OPEN" || view.body === undefined) throw new Error("expected a readable open PR");
       await this.gh.updateEvidence(rt.meta.repo, pr.number, view.body, evidence);
       rt.meta.pr = { number: pr.number, url: pr.url, ...binding };
+      setWatch();
       this.scheduleSave();
       await this.auditStrict("orchestrator", "pr", id, { number: pr.number, created: true, base });
       return { created: true, pr: rt.meta.pr };
@@ -3090,7 +3322,9 @@ export class Coordinator {
     this.notifyWaiters();
   }
 
-  async stop(id: string, opts: { removeWorktree?: boolean; deleteBranch?: boolean; preserveWorktree?: boolean } = {}): Promise<void> {
+  async stop(id: string, opts: { removeWorktree?: boolean; deleteBranch?: boolean; preserveWorktree?: boolean } = {}, automatic = false): Promise<void> {
+    const owner = this.runtimes.get(id);
+    if (owner?.recovering && !automatic) owner.cancelRecovery = true;
     if (!this.runtimes.has(id)) {
       const meta = this.history.find(entry => entry.id === id);
       if (!meta) throw new Error(`unknown session: ${id}`);
@@ -3158,6 +3392,9 @@ export class Coordinator {
   }
 
   async stopAll(): Promise<void> {
+    this.draining = true;
+    if (this.queueTimer) clearInterval(this.queueTimer);
+    await this.dispatchTask;
     if (this.healthTimer) { clearInterval(this.healthTimer); this.healthTimer = null; }
     // Stop periodic work first so no timer can re-dirty state after the final flush.
     if (this.sweeper) {

@@ -1,3 +1,4 @@
+import { scheduleSchema } from "./scheduler.js";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import type { BoardEntry, MailMessage, MessageKind } from "./mailbox.js";
 import { HANDOFF_KINDS, type Outcome, type SessionMeta, type SessionStatus } from "./manager.js";
@@ -251,6 +252,8 @@ function validateHistoryEntry(entry: unknown, index: number, file: string): Sess
     && ["rw", "ro"].includes(lock.mode as string) && typeof lock.ts === "number" && Number.isFinite(lock.ts)
     && (lock.repo === undefined || typeof lock.repo === "string")))) fail(file, `${at}.heldLocks is invalid`);
 
+  if (entry.schedule !== undefined && !scheduleSchema.safeParse(entry.schedule).success) fail(file, at + ".schedule invalid");
+  if (entry.retryCount !== undefined && entry.retryCount !== 1) fail(file, at + ".retryCount invalid");
   if (entry.handoff !== undefined) {
     const notice = entry.handoff;
     if (!isRecord(notice) || typeof notice.id !== "string" || !/^[a-f0-9]{24}$/.test(notice.id)

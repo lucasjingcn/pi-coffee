@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
-import { redactSecrets, SecretDetectedError, type SecretKind, type SecretPolicy } from "./secrets.js";
+import { findSecrets, redactSecrets, SecretDetectedError, type SecretKind, type SecretPolicy } from "./secrets.js";
 import { sha256 } from "./lib/crypto.js";
 
 export const EVIDENCE_SCHEMA_VERSION = 1 as const;
@@ -155,6 +155,19 @@ function capText(text: string, maxBytes: number): Capped {
 function sanitize(text: string, context: string, policy: SecretPolicy): { text: string; redactions: number } {
   const result = redactSecrets(text);
   if (result.redactions === 0) return { text, redactions: 0 };
+  // Diff syntax can resemble a credential assignment. Keep these spans out of
+  // published evidence too, but do not reject a whole run for a parser call or
+  // a known test sentinel. Never exempt a second, overlapping secret pattern.
+  if (policy === "reject" && context === "evidence diff.patch" && findSecrets(text).every(f => {
+    if (f.kind !== "credential-assignment") return false;
+    const span = text.slice(f.start, f.end);
+    const rhs = span.replace(/^[\w]+\s*[:=]\s*/, "");
+    if (findSecrets(rhs).length) return false;
+    return /^(?:"(?:dummy-token|fake-token|test-token|placeholder|REDACTED)"|'(?:dummy-token|fake-token|test-token|placeholder|REDACTED)')$/i.test(rhs)
+      || (/^(?:[\w.]+\.)?(?:Parse(?:Int|Float|Uint)|parseInt|parseFloat|Atoi|Number|Getenv|Sprintf|MustCompile|Contains|NewReader|split|Split|TrimSpace|String|set|frozenset|Counter)$/.test(rhs)
+          && /^\s*\(/.test(text.slice(f.end)))
+      || (/^\w*tokens?\s*:\s*(?:Sequence|Optional|Iterable|ReadonlyArray|Mapping|Iterator)$/i.test(span) && /^\s*[\[(]/.test(text.slice(f.end)));
+  })) return { text: result.text, redactions: result.redactions };
   if (policy === "reject") {
     throw new SecretDetectedError(context, result.kinds as SecretKind[]);
   }

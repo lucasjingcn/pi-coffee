@@ -17,10 +17,10 @@ reference clients. Small fixes stay direct.
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
 [![Protocol](https://img.shields.io/badge/protocol-MCP-6E56CF)](https://modelcontextprotocol.io)
 
-**Latest release: [v0.6.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.6.0).** This
-release adds native Gitea pull requests and exact-head CI checks, lossless transcript pagination,
-stricter push defaults, and proof-safe diagnostics. See the [changelog](CHANGELOG.md) and
-[Gitea integration guide](docs/integrations/gitea.md).
+**[v0.7.0](https://github.com/lucasjingcn/pi-coffee/releases/tag/v0.7.0)** adds an opt-in
+[persistent queue](docs/reference/scheduling.md), dependency scheduling, exclusive resources,
+usage budgets and bounded recovery. Track GitHub or Gitea checks and review outcomes and costs
+in the dashboard. See the [changelog](CHANGELOG.md) and [Gitea guide](docs/integrations/gitea.md).
 
 ## Why bother
 
@@ -151,6 +151,7 @@ The full reference — arguments, gates, edge cases — is in
 | `pi_report` | Outcome counts by purpose, per-task notes, cost coverage and inconsistent successes. |
 | `pi_metrics` | Usage and cost evidence for active and historical sessions. |
 | `pi_record_cost` | Register sourced orchestrator costs or a final worker price with a reference. |
+| `pi_queue` | Inspect or cancel queued work and preview acceptance templates. |
 | `pi_audit` | Verify the hash-chained audit log, or tail its newest entries. |
 | `pi_claim` | Claim repository paths by hand so other workers stay out. |
 | `pi_release` | Release claims held by a session. |

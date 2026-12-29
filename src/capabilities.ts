@@ -16,7 +16,7 @@ export const DAEMON_FEATURES = [
   "historical-proofs",
   "worker-pricing",
   "dashboard-actions",
-  "dependency-gate",
+  "dependency-gate", "durable-queue", "resource-leases", "worker-budgets", "ci-watch", "acceptance-templates", "bounded-recovery",
 ] as const;
 
 export function capabilitiesPayload(opts: { workerStartupPolicy: string; internalEndpoints: string[] }) {
